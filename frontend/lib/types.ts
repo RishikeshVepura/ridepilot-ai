@@ -18,6 +18,8 @@ export interface ChatMessage {
   content: string;
   /** True while assistant tokens are still streaming into this message. */
   streaming?: boolean;
+  turnId?: string;
+  activity?: AgentStep[];
 }
 
 /** Optional GPS coordinate the user can attach as their pickup. */
@@ -62,21 +64,6 @@ export interface Quote {
   available: boolean;
 }
 
-/**
- * One changed ride option carried by a `quote_update` event. A quote_update
- * carries ONLY the options that changed, keyed by (provider, ride_type). A null
- * `new_price` means the option disappeared / became unavailable; a null
- * `old_price` means it newly appeared (design section 8).
- */
-export interface QuoteDeltaChange {
-  provider: string;
-  ride_type: string;
-  old_price: number | null;
-  new_price: number | null;
-  old_pickup_eta_minutes: number | null;
-  new_pickup_eta_minutes: number | null;
-}
-
 // --- Server-pushed SSE event types (design section 9) -----------------------
 
 export interface SessionCreatedEvent {
@@ -93,21 +80,51 @@ export interface DoneEvent {
   type: "done";
 }
 
+export interface ApprovalRequestEvent {
+  type: "approval_request";
+  request_id: string;
+  capability_token: string;
+  booking_id: string;
+  provider: string;
+  ride_type: string;
+  final_price: number;
+  currency: string;
+  verification_version: string;
+  expires_at: string;
+  status: string;
+  turn_id?: string;
+  step_id?: string;
+  activity_sequence?: number;
+}
+
+export type AgentStepStatus =
+  | "in_progress" | "retrying" | "completed" | "failed"
+  | "uncertain" | "skipped" | "waiting_for_input"
+  | "waiting_for_approval" | "declined";
+
+export interface AgentStepEvent {
+  type: "agent_step";
+  turn_id: string;
+  step_id: string;
+  sequence: number;
+  kind: "decision" | "tool";
+  action: string | null;
+  label: string;
+  status: AgentStepStatus;
+  attempt?: number;
+  max_attempts?: number;
+  last_attempt?: { number: number; status: "failed"; detail?: string };
+  detail?: string;
+}
+
+export interface AgentStep extends AgentStepEvent {
+  failedAttempts: Array<{ number: number; detail?: string }>;
+}
+
 export interface QuoteSnapshotEvent {
   type: "quote_snapshot";
   /** The full set of normalized quotes used to seed the ride cards. */
   quotes: Quote[];
-}
-
-export interface QuoteUpdateEvent {
-  type: "quote_update";
-  /** Only the options that changed since the last snapshot/update. */
-  changes: QuoteDeltaChange[];
-}
-
-export interface AiNotificationEvent {
-  type: "ai_notification";
-  message: string;
 }
 
 export interface BookingUpdateEvent {
@@ -151,40 +168,31 @@ export type ServerEvent =
   | SessionCreatedEvent
   | TokenEvent
   | DoneEvent
+  | ApprovalRequestEvent
   | QuoteSnapshotEvent
-  | QuoteUpdateEvent
-  | AiNotificationEvent
   | BookingUpdateEvent
   | RideStatusEvent
   | RouteMapEvent
-  | BookingCreatedEvent;
+  | BookingCreatedEvent
+  | AgentStepEvent;
 
 // --- Derived UI state (built from the events above) -------------------------
 
 /**
- * A single ride option as held in the live ride-card state. Seeded from a
- * `quote_snapshot` quote and mutated in place by `quote_update` deltas keyed by
- * (provider, ride_type). `updatedAt` is bumped on every delta so the card can
- * flash a subtle highlight (Requirement 3.3 silent updates).
+ * A single ride option as held in the ride-card state. Seeded from a
+ * `quote_snapshot` quote. `updatedAt` records the most recent snapshot.
  */
 export interface RideCard {
   provider: string;
   ride_type: string;
-  /** Latest price, or null when the option has disappeared. */
+  /** Price from the most recent fetch, or null when unavailable. */
   price: number | null;
   currency: string;
   pickup_eta_minutes: number | null;
   trip_duration_minutes: number | null;
   available: boolean;
-  /** Epoch ms of the last change applied to this card. */
+  /** Epoch ms of the most recent snapshot applied to this card. */
   updatedAt: number;
-}
-
-/** An AI notification surfaced as a transient banner (Requirement 3.4). */
-export interface NotificationEntry {
-  id: string;
-  message: string;
-  createdAt: number;
 }
 
 /** A ride milestone message for the status timeline (Requirement 6.3). */

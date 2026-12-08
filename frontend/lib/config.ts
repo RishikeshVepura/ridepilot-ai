@@ -21,10 +21,11 @@ export const USER_ID = process.env.NEXT_PUBLIC_USER_ID ?? "demo_user";
 /** Absolute URL for the chat message endpoint (POST, SSE response). */
 export const chatMessageUrl = (): string => `${AI_SERVICE_URL}/api/chat/message`;
 
+export const approvalUrl = (requestId: string): string =>
+  `${AI_SERVICE_URL}/api/approvals/${encodeURIComponent(requestId)}`;
+
 /**
- * Absolute URL for the per-session server-push SSE stream (GET). Used by later
- * tasks (7.2) for live quote/booking updates; provided here so the streaming
- * groundwork is in one place.
+ * Absolute URL for the per-session server-push SSE stream (GET).
  */
 export const sessionStreamUrl = (
   userId: string,
@@ -33,17 +34,3 @@ export const sessionStreamUrl = (
   `${AI_SERVICE_URL}/api/stream/${encodeURIComponent(
     userId,
   )}/${encodeURIComponent(chatSessionId)}`;
-
-/**
- * Absolute URL for stopping quote monitoring of a session (POST). The frontend
- * calls this — typically via navigator.sendBeacon on page unload — to tell the
- * backend "stop looking for changes for this session", so the monitoring worker
- * stops refreshing it once the user leaves.
- */
-export const sessionStopUrl = (
-  userId: string,
-  chatSessionId: string,
-): string =>
-  `${AI_SERVICE_URL}/api/sessions/${encodeURIComponent(
-    userId,
-  )}/${encodeURIComponent(chatSessionId)}/stop`;

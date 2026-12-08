@@ -9,7 +9,8 @@ Per the system design, the frontend talks to **only** the AI Service.
 - `POST /api/chat/message` to the AI Service, with the SSE response body parsed
   incrementally so assistant tokens render live as they stream in.
 - The `chat_session_id` is captured from the first response's `session_created`
-  event and reused on every later message.
+  event and reused on later messages while the page remains open. Reloading or
+  reopening the page starts a new chat session.
 
 Tasks 7.2 (ride cards + the `GET /api/stream/...` server-push connection) and
 7.3 (voice STT/TTS) build on this structure — see `hooks/useChat.ts` (exposes

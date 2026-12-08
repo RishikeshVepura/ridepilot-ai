@@ -19,11 +19,12 @@
  * `onEvent` callback surfaces every parsed server event for future handlers.
  */
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { USER_ID, chatMessageUrl } from "@/lib/config";
 import { parseSSEStream } from "@/lib/sse";
 import type {
+  AgentStepEvent,
   ChatMessage,
   ChatMessageRequest,
   Location,
@@ -54,7 +55,7 @@ const WELCOME_MESSAGE: ChatMessage = {
 export interface UseChatOptions {
   /**
    * Optional hook into every parsed server event (tokens included). Tasks 7.2 /
-   * 7.3 use this to react to quote/booking/notification events and to drive
+   * 7.3 use this to react to quote/booking events and to drive
    * text-to-speech; task 7.1 does not require it.
    */
   onEvent?: (event: ServerEvent) => void;
@@ -73,10 +74,10 @@ export interface UseChatResult {
   sendMessage: (text: string, location?: Location | null) => Promise<void>;
   /**
    * Append a standalone (non-streaming) assistant message to the transcript,
-   * deduped by id. Used to surface proactive AI notifications (price/ETA changes,
-   * ride milestones) inline in the chat, not just as banners.
+   * deduped by id. Can surface ride milestones inline in the chat.
    */
   appendAssistantMessage: (id: string, content: string) => void;
+  applyActivity: (event: AgentStepEvent) => void;
 }
 
 export function useChat(options: UseChatOptions = {}): UseChatResult {
@@ -90,6 +91,11 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
   // Keep the session id in a ref too so concurrent sends read the freshest value
   // without waiting for a re-render.
   const chatSessionIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    // Clear IDs left by older builds. A page load always starts a new chat.
+    window.localStorage.removeItem("ridepilot_chat_session_id");
+  }, []);
 
   /** Append text to a specific assistant message as tokens arrive. */
   const appendToAssistant = useCallback(
@@ -106,9 +112,9 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
   /** Mark an assistant message as no longer streaming. */
   const finalizeAssistant = useCallback((assistantId: string) => {
     setMessages((prev) =>
-      prev.map((m) =>
-        m.id === assistantId ? { ...m, streaming: false } : m,
-      ),
+      prev
+        .filter((m) => m.id !== assistantId || m.content.trim().length > 0 || (m.activity?.length ?? 0) > 0)
+        .map((m) => m.id === assistantId ? { ...m, streaming: false } : m),
     );
   }, []);
 
@@ -131,6 +137,29 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
     },
     [],
   );
+
+  const applyActivity = useCallback((event: AgentStepEvent) => {
+    setMessages((previous) => {
+      const update = (message: ChatMessage): ChatMessage => {
+        const activity = [...(message.activity ?? [])];
+        const index = activity.findIndex((step) => step.step_id === event.step_id);
+        if (index >= 0 && activity[index].sequence >= event.sequence) return message;
+        const failedAttempts = index >= 0 ? [...activity[index].failedAttempts] : [];
+        if (event.last_attempt && !failedAttempts.some((a) => a.number === event.last_attempt?.number)) {
+          failedAttempts.push({ number: event.last_attempt.number, detail: event.last_attempt.detail });
+        }
+        const next = { ...event, failedAttempts };
+        if (index >= 0) activity[index] = next;
+        else activity.push(next);
+        return { ...message, turnId: event.turn_id, activity };
+      };
+      const exact = previous.findIndex((m) => m.turnId === event.turn_id);
+      if (exact >= 0) return previous.map((m, i) => i === exact ? update(m) : m);
+      const pending = previous.findLastIndex((m) => m.role === "assistant" && m.streaming && !m.turnId);
+      if (pending >= 0) return previous.map((m, i) => i === pending ? update(m) : m);
+      return [...previous, update({ id: nextMessageId("activity"), role: "assistant", content: "", streaming: false })];
+    });
+  }, []);
 
   const sendMessage = useCallback(
     async (text: string, location?: Location | null) => {
@@ -163,6 +192,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         location: location ?? null,
       };
 
+      let sawDone = false;
       try {
         const response = await fetch(chatMessageUrl(), {
           method: "POST",
@@ -183,6 +213,10 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
           onEvent?.(event);
 
           switch (event.type) {
+            case "agent_step": {
+              applyActivity(event);
+              break;
+            }
             case "session_created": {
               chatSessionIdRef.current = event.chat_session_id;
               setChatSessionId(event.chat_session_id);
@@ -194,15 +228,16 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
             }
             case "done": {
               // Stream for this turn is complete.
+              sawDone = true;
               break;
             }
             default:
-              // Other event types (quote_update, ai_notification, etc.) can
-              // arrive here once the backend interleaves them; tasks 7.2/7.3
-              // handle them via onEvent. No transcript change needed in 7.1.
+              // Non-transcript events are handled by the session stream or
+              // the caller's onEvent callback.
               break;
           }
         }
+        if (!sawDone) throw new Error("RidePilot's response was interrupted.");
       } catch (err) {
         const messageText =
           err instanceof Error ? err.message : "Failed to reach the AI Service.";
@@ -214,8 +249,13 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
             m.id === assistantId
               ? {
                   ...m,
+                  activity: m.activity?.map((step) =>
+                    step.status === "in_progress" || step.status === "retrying"
+                      ? { ...step, status: "uncertain" as const, detail: "Connection interrupted" }
+                      : step,
+                  ),
                   content:
-                    m.content.length > 0
+                    m.content.length > 0 || (m.activity?.length ?? 0) > 0
                       ? m.content
                       : `⚠️ ${messageText}`,
                   streaming: false,
@@ -228,7 +268,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         setIsStreaming(false);
       }
     },
-    [appendToAssistant, finalizeAssistant, isStreaming, onEvent],
+    [appendToAssistant, applyActivity, finalizeAssistant, isStreaming, onEvent],
   );
 
   return {
@@ -239,5 +279,6 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
     error,
     sendMessage,
     appendAssistantMessage,
+    applyActivity,
   };
 }

@@ -303,6 +303,52 @@ body {
   justify-content: center;
 }
 
+.message-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-activity {
+  align-self: flex-start;
+  width: min(100%, 560px);
+  margin: 2px 0 4px 8px;
+  color: var(--text-dim);
+  font-size: 13px;
+}
+
+.agent-activity__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.agent-activity__toggle:hover,
+.agent-activity__toggle:focus-visible { color: var(--text); }
+.agent-activity__count { color: var(--text-faint); font-weight: 400; }
+.agent-activity__chevron { font-size: 18px; line-height: 1; }
+.agent-activity__rows { margin: 4px 0 0 10px; padding-left: 12px; border-left: 1px solid var(--border); }
+.agent-step { padding: 5px 0; }
+.agent-step__main { display: flex; align-items: center; gap: 8px; min-height: 20px; }
+.agent-step__icon { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: none; font-size: 15px; font-weight: 700; }
+.agent-step__icon--completed { color: var(--success); }
+.agent-step__icon--failed { color: var(--danger); }
+.agent-step__icon--retrying, .agent-step__icon--waiting_for_approval, .agent-step__icon--uncertain { color: var(--warning); }
+.agent-step__label { color: var(--text); }
+.agent-step__status { margin-left: auto; color: var(--text-faint); font-size: 12px; white-space: nowrap; }
+.agent-step__attempt, .agent-step__detail { margin: 3px 0 0 24px; color: var(--text-faint); font-size: 12px; }
+.agent-step__attempt span { color: var(--danger); font-weight: 700; }
+.agent-step__spinner { width: 13px; height: 13px; border: 2px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: agent-spin .8s linear infinite; }
+@keyframes agent-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .agent-step__spinner { animation: none; border-top-color: var(--accent); } }
+
 .empty-state {
   text-align: center;
   color: var(--text-dim);
@@ -573,98 +619,6 @@ body {
   display: flex;
   flex-direction: column;
   gap: 16px;
-}
-
-/* Notifications ----------------------------------------------------------- */
-.notifications {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 22px 0;
-}
-
-.notification {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  background: linear-gradient(
-    135deg,
-    rgba(91, 140, 255, 0.16),
-    rgba(122, 107, 255, 0.1)
-  );
-  border: 1px solid rgba(91, 140, 255, 0.45);
-  color: var(--text);
-  font-size: 14px;
-  box-shadow: var(--shadow-md);
-  animation: notif-in 0.28s cubic-bezier(0.22, 1, 0.36, 1);
-  position: relative;
-  overflow: hidden;
-}
-
-/* Countdown progress bar — shrinks left-to-right over the auto-dismiss window.
-   Its animation-duration is set inline from AUTO_DISMISS_MS so JS and CSS stay
-   in sync. */
-.notification__progress {
-  position: absolute;
-  left: 0;
-  bottom: 0;
-  height: 3px;
-  width: 100%;
-  background: var(--accent-gradient);
-  transform-origin: left center;
-  animation-name: notif-progress;
-  animation-timing-function: linear;
-  animation-fill-mode: forwards;
-}
-
-@keyframes notif-progress {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
-}
-
-@keyframes notif-in {
-  from {
-    opacity: 0;
-    transform: translateY(-6px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.notification__icon {
-  font-size: 16px;
-  line-height: 1;
-}
-
-.notification__message {
-  flex: 1;
-}
-
-.notification__dismiss {
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 20px;
-  line-height: 1;
-  cursor: pointer;
-  padding: 0 4px;
-  border-radius: 6px;
-  transition:
-    color 0.15s ease,
-    background 0.15s ease;
-}
-
-.notification__dismiss:hover {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.06);
 }
 
 /* Ride cards -------------------------------------------------------------- */
@@ -1038,4 +992,185 @@ body {
 
 .route-map .leaflet-control-attribution a {
   color: var(--text-dim);
+}
+/* Booking approval appears in the same chat flow as its waiting activity. */
+.approval-card {
+  flex: 0 1 auto;
+  overflow-y: auto;
+  max-height: min(440px, 58vh);
+  margin: 0 0 16px 8px;
+  padding: 20px;
+  border: 1px solid rgba(91, 140, 255, 0.38);
+  border-radius: var(--radius-lg);
+  background:
+    radial-gradient(400px 180px at 0 0, rgba(91, 140, 255, 0.14), transparent 75%),
+    var(--surface-2);
+  box-shadow: var(--shadow-lg);
+}
+
+.approval-card__heading {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+}
+
+.approval-card__icon {
+  flex: 0 0 42px;
+  display: grid;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border: 1px solid rgba(91, 140, 255, 0.32);
+  border-radius: 13px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.approval-card__icon svg {
+  width: 22px;
+  height: 22px;
+}
+
+.approval-card__eyebrow {
+  margin: 0 0 2px;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.approval-card h2 {
+  margin: 0;
+  color: var(--text);
+  font-size: 18px;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+}
+
+.approval-card__offer {
+  display: flex;
+  justify-content: space-between;
+  gap: 18px;
+  margin-top: 18px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(10, 12, 16, 0.42);
+}
+
+.approval-card__ride,
+.approval-card__price {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.approval-card__ride strong {
+  overflow-wrap: anywhere;
+  font-size: 15px;
+}
+
+.approval-card__price {
+  align-items: flex-end;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.approval-card__price strong {
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1.1;
+  letter-spacing: -0.03em;
+}
+
+.approval-card__label {
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.approval-card__explanation {
+  margin: 14px 0 0;
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.approval-card__expiry {
+  margin: 9px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.approval-card__actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+.approval-card__actions button {
+  min-height: 43px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.approval-card__actions button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.approval-card__actions button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 3px;
+}
+
+.approval-card__confirm {
+  flex: 1;
+  border: 1px solid transparent;
+  background: var(--accent-gradient);
+  color: #fff;
+}
+
+.approval-card__confirm:hover:not(:disabled) {
+  background: var(--accent-strong);
+}
+
+.approval-card__decline {
+  border: 1px solid var(--border);
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.approval-card__decline:hover:not(:disabled) {
+  border-color: var(--text-dim);
+}
+
+.approval-card__error {
+  margin: 12px 0 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+@media (max-width: 560px) {
+  .approval-card {
+    margin: 0 14px 12px;
+    padding: 16px;
+  }
+
+  .approval-card__offer {
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .approval-card__price {
+    align-items: flex-start;
+    text-align: left;
+  }
 }

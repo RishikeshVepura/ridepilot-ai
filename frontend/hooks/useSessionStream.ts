@@ -6,12 +6,10 @@
  * `GET /api/stream/{user_id}/{chat_session_id}`.
  *
  * Why a separate hook (and not useChat's `onEvent`)?
- *   Background events (`quote_update`, `ai_notification`, `booking_update`,
- *   `ride_status`) can arrive on BOTH the POST `/api/chat/message` response
- *   (surfaced via useChat's `onEvent`) AND this dedicated GET stream. To avoid
- *   double-applying deltas, we pick ONE path for non-token state: this GET
- *   stream is the single source of truth for ride cards, notifications, and
- *   booking/ride status. useChat remains responsible only for the transcript
+ *   Server-pushed events can arrive on BOTH the POST `/api/chat/message` response
+ *   (surfaced via useChat's `onEvent`) AND this dedicated GET stream. This GET
+ *   stream is the single source of truth for ride cards and booking/ride status.
+ *   useChat remains responsible only for the transcript
  *   (user/assistant `token` text). The two never write the same state.
  *
  * Why `EventSource` (not the fetch-based `parseSSEStream`)?
@@ -20,23 +18,18 @@
  *   backoff for free. The fetch reader in `lib/sse.ts` exists for the POST
  *   response, whose body cannot be consumed by `EventSource`.
  *
- * Ride-card state (Requirements 2.3, 3.3):
+ * Ride-card state:
  *   Cards are held in a Map keyed by `${provider}::${ride_type}`. A
- *   `quote_snapshot` seeds the full set; each `quote_update` merges only the
- *   changed options into existing cards (or adds newly-appeared ones), bumping
- *   `updatedAt` so the UI can flash a subtle highlight. A null `new_price`
- *   marks the option unavailable.
+ *   `quote_snapshot` replaces the full set after each on-demand fetch.
  */
 
 import { useEffect, useRef, useState } from "react";
 
-import { sessionStopUrl, sessionStreamUrl } from "@/lib/config";
+import { sessionStreamUrl } from "@/lib/config";
 import type {
   BookingState,
   MapRoute,
-  NotificationEntry,
   Quote,
-  QuoteDeltaChange,
   RideCard,
   RideStatusEntry,
   ServerEvent,
@@ -48,17 +41,15 @@ function cardKey(provider: string, rideType: string): string {
 }
 
 let entryCounter = 0;
-/** Process-unique id for notification / status list entries. */
+/** Process-unique id for status list entries. */
 function nextEntryId(prefix: string): string {
   entryCounter += 1;
   return `${prefix}_${Date.now()}_${entryCounter}`;
 }
 
 export interface UseSessionStreamResult {
-  /** Live ride cards, newest snapshot/delta applied. */
+  /** Ride cards from the latest on-demand quote snapshot. */
   rideCards: RideCard[];
-  /** AI notification banners, newest last. */
-  notifications: NotificationEntry[];
   /** Ride milestone timeline, newest last. */
   rideStatuses: RideStatusEntry[];
   /** Current booking state, or null before any booking_update. */
@@ -69,8 +60,6 @@ export interface UseSessionStreamResult {
   isBooked: boolean;
   /** True while the EventSource connection is open. */
   connected: boolean;
-  /** Dismiss a single notification banner. */
-  dismissNotification: (id: string) => void;
 }
 
 /**
@@ -85,11 +74,9 @@ export function useSessionStream(
   userId: string,
   chatSessionId: string | null,
 ): UseSessionStreamResult {
-  // Cards live in a ref-backed Map so merges read the freshest value without
-  // depending on a render; a parallel state list drives rendering.
+  // Cards live in a ref-backed Map; a parallel state list drives rendering.
   const cardsRef = useRef<Map<string, RideCard>>(new Map());
   const [rideCards, setRideCards] = useState<RideCard[]>([]);
-  const [notifications, setNotifications] = useState<NotificationEntry[]>([]);
   const [rideStatuses, setRideStatuses] = useState<RideStatusEntry[]>([]);
   const [booking, setBooking] = useState<BookingState | null>(null);
   const [route, setRoute] = useState<MapRoute | null>(null);
@@ -118,43 +105,6 @@ export function useSessionStream(
       });
     }
     cardsRef.current = next;
-    flushCards();
-  };
-
-  /** Merge only the changed options from a delta into the card map. */
-  const applyDelta = (changes: QuoteDeltaChange[]) => {
-    const now = Date.now();
-    const map = cardsRef.current;
-    for (const change of changes) {
-      const key = cardKey(change.provider, change.ride_type);
-      const existing = map.get(key);
-      // new_price === null => the option disappeared / is unavailable.
-      const disappeared = change.new_price === null;
-
-      if (existing) {
-        map.set(key, {
-          ...existing,
-          price: change.new_price ?? existing.price,
-          pickup_eta_minutes:
-            change.new_pickup_eta_minutes ?? existing.pickup_eta_minutes,
-          available: !disappeared,
-          updatedAt: now,
-        });
-      } else if (!disappeared) {
-        // Newly appeared option (old_price was null). Seed a fresh card; we may
-        // not know currency/trip duration from a delta, so use sensible defaults.
-        map.set(key, {
-          provider: change.provider,
-          ride_type: change.ride_type,
-          price: change.new_price,
-          currency: "USD",
-          pickup_eta_minutes: change.new_pickup_eta_minutes ?? null,
-          trip_duration_minutes: null,
-          available: true,
-          updatedAt: now,
-        });
-      }
-    }
     flushCards();
   };
 
@@ -188,19 +138,6 @@ export function useSessionStream(
       switch (event.type) {
         case "quote_snapshot":
           seedFromSnapshot(event.quotes ?? []);
-          break;
-        case "quote_update":
-          applyDelta(event.changes ?? []);
-          break;
-        case "ai_notification":
-          setNotifications((prev) => [
-            ...prev,
-            {
-              id: nextEntryId("notif"),
-              message: event.message,
-              createdAt: Date.now(),
-            },
-          ]);
           break;
         case "booking_update":
           setBooking({
@@ -246,39 +183,13 @@ export function useSessionStream(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId, chatSessionId]);
 
-  // Tell the backend to stop monitoring this session when the user leaves the
-  // page (refresh / close / navigation). navigator.sendBeacon is built for
-  // unload-time requests: it's fire-and-forget and not cancelled by the page
-  // going away. The backend cancels the linked quote session so the monitoring
-  // worker stops refreshing it.
-  useEffect(() => {
-    if (!chatSessionId) {
-      return;
-    }
-    const stopMonitoring = () => {
-      try {
-        navigator.sendBeacon?.(sessionStopUrl(userId, chatSessionId));
-      } catch {
-        // Best-effort only; nothing we can do during unload.
-      }
-    };
-    window.addEventListener("pagehide", stopMonitoring);
-    return () => window.removeEventListener("pagehide", stopMonitoring);
-  }, [userId, chatSessionId]);
-
-  const dismissNotification = (id: string) => {
-    setNotifications((prev) => prev.filter((n) => n.id !== id));
-  };
-
   return {
     rideCards,
-    notifications,
     rideStatuses,
     booking,
     route,
     isBooked,
     connected,
-    dismissNotification,
   };
 }
 
@@ -291,7 +202,7 @@ const PROVIDER_ORDER: Record<string, number> = {
 
 /**
  * Stable card ordering: by provider order, then cheapest first, then ride type.
- * Keeps the grid from reshuffling on every silent price tick.
+ * Keeps the grid stable across on-demand snapshots.
  */
 function sortCards(cards: RideCard[]): RideCard[] {
   return [...cards].sort((a, b) => {

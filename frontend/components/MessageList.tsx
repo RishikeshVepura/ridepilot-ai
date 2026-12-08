@@ -1,21 +1,28 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import type { ChatMessage } from "@/lib/types";
 import { MessageBubble } from "./MessageBubble";
+import { AgentActivity } from "./AgentActivity";
 
 /**
  * The scrollable transcript. Auto-scrolls to the newest content as messages
  * arrive or stream in, and shows an empty-state prompt before the first message.
  */
-export function MessageList({ messages }: { messages: ChatMessage[] }) {
+export function MessageList({
+  messages, approvalCard, approvalTurnId,
+}: {
+  messages: ChatMessage[];
+  approvalCard?: ReactNode;
+  approvalTurnId?: string;
+}) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Keep the latest tokens in view as the assistant streams.
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages]);
+  }, [messages, approvalCard]);
 
   if (messages.length === 0) {
     return (
@@ -34,8 +41,13 @@ export function MessageList({ messages }: { messages: ChatMessage[] }) {
   return (
     <div className="message-list">
       {messages.map((message) => (
-        <MessageBubble key={message.id} message={message} />
+        <div key={message.id} className="message-turn">
+          {message.activity && <AgentActivity steps={message.activity} />}
+          {approvalCard && approvalTurnId === message.turnId && approvalTurnId ? approvalCard : null}
+          {(message.content.trim() || (message.streaming && !message.activity?.length)) && <MessageBubble message={message} />}
+        </div>
       ))}
+      {approvalCard && (!approvalTurnId || !messages.some((message) => message.turnId === approvalTurnId)) ? approvalCard : null}
       <div ref={bottomRef} />
     </div>
   );

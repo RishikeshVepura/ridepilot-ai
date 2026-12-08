@@ -1,6 +1,6 @@
 # RidePilot AI
 
-An AI-powered ride assistant that helps users search for rides, compare providers, monitor live prices, and book — built as a production-style microservices project. Users chat (typed or voice) with an AI agent that calls real backend services through a tool-calling loop; the UI streams replies token by token and shows a live route map, ride options, and ride status.
+An AI-powered ride assistant that helps users search for rides, compare providers, and book. Users chat (typed or voice) with an AI agent that calls backend services through a tool loop; the UI shows replies, a route map, ride options, and ride status.
 
 ## Architecture
 
@@ -9,7 +9,7 @@ Five containers plus PostgreSQL, orchestrated with `docker-compose`.
 | Service | Role | Port |
 |---|---|---|
 | **ai-service** | Central hub. Owns all frontend communication, the LLM tool-calling loop, chat state, and the SSE event stream. | 8001 |
-| **quote-service** | Quote sessions, parallel provider fan-out, and background price monitoring. | 8002 |
+| **quote-service** | Quote sessions and on-demand parallel provider quotes. | 8002 |
 | **booking-service** | Booking lifecycle: create, verify final price, confirm (idempotent), cancel, and ride-status tracking. | 8003 |
 | **mock-providers** | Simulated Uber / Lyft / Waymo APIs (in-memory, fluctuating prices). | 8004 |
 | **frontend** | Next.js chat UI with streaming, route map, and ride cards. | 3000 |
@@ -28,7 +28,7 @@ Browser ──POST /api/chat/message──▶ ai-service
 Browser ◀──SSE token stream + events (quotes, route map, booking, ride status)── ai-service
 ```
 
-The **quote-service** also runs a background monitor that re-fetches prices on an interval and pushes `QUOTE_DELTA` events to the ai-service, which relays them to the browser over SSE. The **booking-service** runs a background worker that polls ride status after confirmation.
+Quotes are fetched on demand. The **booking-service** runs a background worker that polls ride status after confirmation.
 
 Boundary rule: the LLM never touches a database or a provider directly. It can only request named backend tools; the ai-service executes them against the quote/booking services, which are the source of truth.
 
@@ -37,7 +37,7 @@ Boundary rule: the LLM never touches a database or a provider directly. It can o
 - **Backend:** Python 3.12, FastAPI, SQLAlchemy 2 (async) + asyncpg, httpx, Pydantic v2, LiteLLM.
 - **Frontend:** Next.js 14, React 18, TypeScript, Leaflet / react-leaflet (route map), Web Speech API (voice).
 - **Infra:** Docker Compose, PostgreSQL 16.
-- **LLM:** LiteLLM connects directly to either the Gemini API or a local Ollama model. A no-key deterministic stub mode is built in for a zero-config first run.
+- **LLM:** LiteLLM connects directly to either the Gemini API or a local Ollama model. A configured model is required for chat turns.
 
 ## Backend architecture (layered)
 
@@ -55,7 +55,7 @@ booking-service/            # (quote-service and mock-providers mirror this layo
 ├── models/                 # SQLAlchemy ORM models
 ├── db/                     # Database class: engine, session factory, schema bootstrap
 ├── provider/               # outbound provider client (mock-providers uses a catalog/ instead)
-├── workers/                # background workers (ride tracker / quote monitor)
+├── workers/                # booking ride tracker
 └── core/                   # domain exceptions (mapped to HTTP status codes in the routes)
 ```
 
@@ -66,16 +66,14 @@ its agent-specific concerns (it's a hub, not a plain CRUD service):
 ai-service/
 ├── main.py                 # app, logging (incl. optional file trace), CORS, lifespan
 ├── api/                    # HTTP layer
-│   ├── chat_routes.py      # chat endpoint (SSE stream) + stream/stop endpoints
+│   ├── chat_routes.py      # chat response and session event streams
+│   ├── approval_routes.py  # one-time human approval decision
 │   ├── event_routes.py     # POST /internal/events consumer
 │   └── dependencies.py     # session + service singletons wiring
-├── services/               # ChatResponder (stub + seam), LLMService (live tool loop),
-│   │                       # EventService, and pure notification-decision logic
-│   ├── responder.py
-│   ├── llm_service.py
-│   ├── event_service.py
-│   └── notifications.py
-├── tools/                  # backend tool layer (calls quote/booking services) + tool schemas
+├── agent/                  # transcript, model/tool loop, and tool executor
+├── services/               # ChatService, approval and booking event handling
+├── tools/                  # registered model tools and validated handlers
+├── integrations/           # Quote and Booking Service HTTP clients
 ├── repositories/           # ChatRepository — chat session/message/context access
 ├── schemas/                # chat + internal-event Pydantic models
 ├── models/                 # SQLAlchemy ORM models (chat sessions/messages)
@@ -120,7 +118,7 @@ Then open the UI at http://localhost:3000.
 
 Configure the provider with environment variables only — no code changes:
 
-- **No-key stub (zero config):** leave `GEMINI_API_KEY` empty. It is deterministic and makes no real model request.
+- **A configured model is required:** without a Gemini key or reachable local Ollama endpoint, chat returns a model-unavailable error.
 - **Gemini API:**
   ```
   LLM_PROVIDER=gemini
@@ -173,7 +171,7 @@ docker compose -f docker-compose.yml up -d --build
 - **Streaming chat** — replies stream token by token over Server-Sent Events.
 - **Tool-calling agent** — the model drives the flow by calling backend tools (search, fetch, select, book, verify, confirm, cancel); the backend owns all ids, prices, and coordinates.
 - **Ride-state grounding** — each turn injects an authoritative "current ride state" summary (pickup/dropoff, status, available options) so the model doesn't re-ask or drift.
-- **Live price monitoring** — the quote-service refreshes prices on an interval and pushes deltas to the UI.
+- **On-demand quotes** — the agent fetches current options when requested.
 - **Ride-status tracking** — after confirmation, the booking-service polls provider status and records milestones.
 - **Route map** — the UI renders pickup/dropoff on a Leaflet map once a search starts.
 - **Voice** — optional speech input/output in the browser.
@@ -189,7 +187,7 @@ All configuration is via `.env` (see `.env.example` for the full annotated list)
 | `OLLAMA_BASE_URL` / `OLLAMA_MODEL` | Local Ollama endpoint and model selection. |
 | `LLM_MAX_TOKENS` / `LLM_TEMPERATURE` | Per-call output cap and sampling temperature. The service hard-caps output at 256 tokens. |
 | `CHAT_CONTEXT_MESSAGE_LIMIT` | How many recent chat messages are replayed into each LLM turn. |
-| `QUOTE_REFRESH_INTERVAL_SECONDS` | Price-monitoring cadence. |
+| `AI_MAX_TOOL_ROUNDS` / `AI_MAX_TOOL_CALLS_PER_ROUND` | Bounded agent-turn safety limits. |
 | `RIDE_STATUS_POLL_INTERVAL_SECONDS` | Ride-status polling cadence. |
 | `TEST_PICKUP_/DROPOFF_LAT/LNG` | Stand-in coordinates (no geocoding yet). |
 | `CORS_ALLOW_ORIGINS` | Browser origins allowed to call the AI Service. |

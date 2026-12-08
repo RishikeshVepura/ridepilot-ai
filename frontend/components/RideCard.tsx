@@ -7,9 +7,8 @@ import type { RideCard as RideCardData } from "@/lib/types";
 
 /**
  * A single ride option card: ride type, price, pickup ETA, trip duration, and
- * availability. When its `updatedAt` changes (a `quote_update` touched it) the
- * card briefly flashes a highlight so silent price/ETA refreshes are visible
- * without being noisy (Requirement 3.3).
+ * availability. When a new on-demand snapshot updates its `updatedAt`, the
+ * card briefly flashes a highlight.
  */
 export function RideCard({ card }: { card: RideCardData }) {
   const [highlight, setHighlight] = useState(false);
