@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -17,6 +18,7 @@ from catalog.providers import (
     ProviderCatalog,
 )
 from core.exceptions import (
+    ApprovedPriceExceededError,
     BookingNotFoundError,
     RideTypeNotAvailableError,
     UnknownProviderError,
@@ -29,6 +31,12 @@ from services.provider_service import ProviderService
 class ProviderServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.service = ProviderService(BookingStore(), ProviderCatalog())
+
+    def test_price_fluctuation_can_be_disabled(self) -> None:
+        with patch.dict(os.environ, {"MOCK_PRICE_FLUCTUATION_ENABLED": "false"}):
+            with patch("services.provider_service.random.uniform") as random_price:
+                self.assertEqual(self.service._fluctuate_price(24.80), 24.80)
+                random_price.assert_not_called()
 
     @patch("services.provider_service.random.randint", return_value=-3)
     @patch("services.provider_service.random.uniform")
@@ -72,6 +80,7 @@ class ProviderServiceTests(unittest.TestCase):
             dropoff_lat=37.78,
             dropoff_lng=-122.41,
             idempotency_key="provider-retry-key",
+            approved_price_ceiling=100,
         )
 
         first = self.service.create_booking("uber", request)
@@ -94,9 +103,27 @@ class ProviderServiceTests(unittest.TestCase):
             dropoff_lat=0,
             dropoff_lng=0,
             idempotency_key="invalid-ride-key",
+            approved_price_ceiling=100,
         )
         with self.assertRaises(RideTypeNotAvailableError):
             self.service.create_booking("uber", request)
+
+    @patch("services.provider_service.random.uniform", side_effect=lambda low, high: high)
+    def test_price_above_ceiling_does_not_create_booking(self, _mocked_uniform) -> None:
+        request = BookingRequest(
+            ride_type="UberX",
+            pickup_lat=37.77,
+            pickup_lng=-122.42,
+            dropoff_lat=37.78,
+            dropoff_lng=-122.41,
+            idempotency_key="too-expensive",
+            approved_price_ceiling=24.80,
+        )
+
+        with self.assertRaises(ApprovedPriceExceededError):
+            self.service.create_booking("uber", request)
+
+        self.assertIsNone(self.service.store.get_by_idempotency_key("too-expensive"))
 
     def test_missing_booking_raises_domain_errors(self) -> None:
         with self.assertRaises(BookingNotFoundError):

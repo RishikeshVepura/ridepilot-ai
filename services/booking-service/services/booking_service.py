@@ -24,6 +24,7 @@ from __future__ import annotations
 import uuid
 
 from core.exceptions import (
+    ApprovedPriceExceededError,
     BookingNotFoundError,
     ConfirmationNotExplicitError,
     ConflictingBookingError,
@@ -37,7 +38,11 @@ from models.booking_models import (
     BookingEventType,
     BookingStatus,
 )
-from provider.provider import ProviderClient, ProviderError
+from provider.provider import (
+    ProviderClient,
+    ProviderError,
+    ProviderPriceExceededError,
+)
 from repositories.booking_repository import BookingRepository
 from schemas.booking_schemas import (
     BookingEventOut,
@@ -137,7 +142,14 @@ class BookingService:
             MissingCoordinatesError: If pickup/dropoff coordinates are absent.
             ProviderUnavailableError: If the provider call fails.
         """
-        booking = await self._get_or_raise(booking_id)
+        booking = await self._get_or_raise(booking_id, lock=True)
+        if booking.status not in (
+            BookingStatus.CREATED.value,
+            BookingStatus.FINAL_PRICE_VERIFIED.value,
+        ):
+            raise InvalidBookingStatusError(
+                f"Cannot verify a booking in status {booking.status}"
+            )
         pickup_lat, pickup_lng, dropoff_lat, dropoff_lng = self._require_coords(booking)
 
         try:
@@ -165,26 +177,27 @@ class BookingService:
         await self.repository.flush()
 
         sequence = await self.repository.next_event_sequence(booking_id)
-        self.repository.add(
-            BookingEvent(
-                booking_id=booking.id,
-                event_type=BookingEventType.FINAL_PRICE_VERIFIED.value,
-                sequence=sequence,
-                payload={
-                    "selected_price": selected_price,
-                    "final_price": final_price,
-                    "price_changed": price_changed,
-                    "price_difference": price_difference,
-                    "currency": verified.currency,
-                },
-            )
+        verification_event = BookingEvent(
+            booking_id=booking.id,
+            event_type=BookingEventType.FINAL_PRICE_VERIFIED.value,
+            sequence=sequence,
+            payload={
+                "selected_price": selected_price,
+                "final_price": final_price,
+                "price_changed": price_changed,
+                "price_difference": price_difference,
+                "currency": verified.currency,
+            },
         )
+        self.repository.add(verification_event)
 
         await self.repository.commit()
         await self.repository.refresh(booking)
 
         return VerifyBookingResponse(
-            booking=BookingOut.model_validate(booking),
+            booking=BookingOut.model_validate(booking).model_copy(
+                update={"verification_version": verification_event.id}
+            ),
             selected_price=selected_price,
             final_price=final_price,
             price_changed=price_changed,
@@ -223,13 +236,32 @@ class BookingService:
                 this provider.
             ProviderUnavailableError: If the provider call fails.
         """
-        booking = await self._get_or_raise(booking_id)
+        booking = await self._get_or_raise(booking_id, lock=True)
 
         # Explicit confirmation is mandatory — never confirm implicitly.
         if not req.confirmed:
             raise ConfirmationNotExplicitError(
                 "Explicit confirmation is required (confirmed must be true)"
             )
+
+        current_version = await self.repository.latest_verification_id(booking_id)
+        if current_version != req.verification_version:
+            raise InvalidBookingStatusError(
+                "Verified offer changed; request approval again"
+            )
+
+        if booking.status not in (
+            BookingStatus.FINAL_PRICE_VERIFIED.value,
+            BookingStatus.CONFIRMED.value,
+        ):
+            raise InvalidBookingStatusError(
+                "Booking must be verified before confirmation"
+            )
+        if (
+            booking.final_price is not None
+            and float(booking.final_price) > req.approved_price_ceiling
+        ):
+            raise ApprovedPriceExceededError("Verified price exceeds approved ceiling")
 
         # Cancelled/failed/expired bookings cannot be confirmed.
         if booking.status in (
@@ -291,7 +323,10 @@ class BookingService:
                 pickup_lng=pickup_lng,
                 dropoff_lat=dropoff_lat,
                 dropoff_lng=dropoff_lng,
+                approved_price_ceiling=req.approved_price_ceiling,
             )
+        except ProviderPriceExceededError as exc:
+            raise ApprovedPriceExceededError(str(exc)) from exc
         except ProviderError as exc:
             # Leave the booking in its current (pre-confirmation) state rather
             # than marking it CONFIRMED. The persisted idempotency key makes a
@@ -330,6 +365,14 @@ class BookingService:
             final_price=float(provider_booking.final_price),
             currency=provider_booking.currency,
             idempotent_replay=False,
+        )
+
+    async def get_booking(self, booking_id: uuid.UUID) -> BookingOut:
+        """Read current booking and the stable version of its latest verification."""
+        booking = await self._get_or_raise(booking_id)
+        version = await self.repository.latest_verification_id(booking_id)
+        return BookingOut.model_validate(booking).model_copy(
+            update={"verification_version": version}
         )
 
     async def cancel_booking(self, booking_id: uuid.UUID) -> Booking:
@@ -411,9 +454,14 @@ class BookingService:
             events=[BookingEventOut.model_validate(e) for e in events],
         )
 
-    async def _get_or_raise(self, booking_id: uuid.UUID) -> Booking:
+    async def _get_or_raise(
+        self, booking_id: uuid.UUID, *, lock: bool = False
+    ) -> Booking:
         """Load a booking or raise BookingNotFoundError."""
-        booking = await self.repository.get_by_id(booking_id)
+        if lock:
+            booking = await self.repository.get_locked(booking_id)
+        else:
+            booking = await self.repository.get_by_id(booking_id)
         if booking is None:
             raise BookingNotFoundError(booking_id)
         return booking

@@ -17,6 +17,7 @@ from models.booking_models import (
     ACTIVE_BOOKING_STATUSES,
     Booking,
     BookingEvent,
+    BookingEventType,
 )
 
 
@@ -34,6 +35,12 @@ class BookingRepository:
     async def get_by_id(self, booking_id: uuid.UUID) -> Booking | None:
         """Return the booking with this id, or None when it does not exist."""
         return await self.session.get(Booking, booking_id)
+
+    async def get_locked(self, booking_id: uuid.UUID) -> Booking | None:
+        result = await self.session.execute(
+            select(Booking).where(Booking.id == booking_id).with_for_update()
+        )
+        return result.scalar_one_or_none()
 
     def add(self, instance: object) -> None:
         """Stage a new ORM instance (Booking or BookingEvent) for insertion."""
@@ -79,6 +86,18 @@ class BookingRepository:
             .order_by(BookingEvent.sequence.asc(), BookingEvent.created_at.asc())
         )
         return list(result.scalars().all())
+
+    async def latest_verification_id(self, booking_id: uuid.UUID) -> uuid.UUID | None:
+        result = await self.session.execute(
+            select(BookingEvent.id)
+            .where(
+                BookingEvent.booking_id == booking_id,
+                BookingEvent.event_type == BookingEventType.FINAL_PRICE_VERIFIED.value,
+            )
+            .order_by(BookingEvent.sequence.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
 
     async def list_active_booking_ids(self) -> list[uuid.UUID]:
         """Return ids of confirmed/active bookings that have a provider booking id.

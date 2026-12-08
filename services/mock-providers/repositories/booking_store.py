@@ -28,7 +28,7 @@ class BookingStore:
         """
         # provider_booking_id -> booking record
         self._bookings: dict[str, dict] = {}
-        # idempotency_key -> provider_booking_id (repeat confirms return the same booking)
+        # idempotency_key -> provider_booking_id; repeat confirms reuse it.
         self._idempotency: dict[str, str] = {}
 
         speed = (
@@ -98,6 +98,10 @@ class BookingStore:
             The booking record dict, or None if no booking exists with that id.
         """
         return self._bookings.get(provider_booking_id)
+
+    def get_by_idempotency_key(self, key: str) -> dict | None:
+        booking_id = self._idempotency.get(key)
+        return self._bookings.get(booking_id) if booking_id else None
 
     def cancel_booking(self, provider_booking_id: str) -> bool:
         """Mark a booking as cancelled.

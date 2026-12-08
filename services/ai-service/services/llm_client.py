@@ -22,13 +22,12 @@ async def create_llm_stream(
     if not settings.enabled:
         raise RuntimeError(f"{settings.provider} is not configured")
 
-    # Imported lazily so no-key stub mode does not require LiteLLM at import time.
+    # Imported lazily so configuration checks do not require the provider client.
     from litellm import acompletion
 
     request: dict[str, Any] = {
         "model": settings.model,
         "messages": messages,
-        "tools": tool_schemas,
         "stream": True,
         "max_tokens": settings.max_tokens,
         "temperature": settings.temperature,
@@ -37,6 +36,10 @@ async def create_llm_stream(
         # quota consumption less predictable.
         "num_retries": 0,
     }
+    # A no-tool call omits the provider field entirely. The first isolated loop
+    # uses this path, and a later failure-explanation call will use it as well.
+    if tool_schemas:
+        request["tools"] = tool_schemas
     if observability_metadata:
         request["metadata"] = observability_metadata
     if settings.api_key is not None:

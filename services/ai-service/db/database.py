@@ -75,6 +75,8 @@ class Database:
         """
         # Imported for its side effect of registering models on Base.metadata.
         import models.chat_models  # noqa: F401
+        import models.approval_models  # noqa: F401
+        import models.approval_models  # noqa: F401
 
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)

@@ -4,7 +4,7 @@ These Pydantic models define the shape of data flowing in and out of the mock
 provider endpoints. FastAPI uses them for validation and automatic API docs.
 """
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class QuoteOption(BaseModel):
@@ -57,6 +57,7 @@ class BookingRequest(BaseModel):
     dropoff_lat: float
     dropoff_lng: float
     idempotency_key: str
+    approved_price_ceiling: float = Field(gt=0, allow_inf_nan=False)
 
 
 class BookingResponse(BaseModel):

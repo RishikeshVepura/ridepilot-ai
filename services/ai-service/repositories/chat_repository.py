@@ -1,8 +1,8 @@
 """Data-access layer for chat sessions, messages, and conversation context.
 
 The :class:`ChatRepository` is the persistence layer the AI Service request
-handling builds on. It is intentionally thin over SQLAlchemy so the chat handler,
-the responder, the LLM loop, and the event consumer can stay focused on
+handling builds on. It is intentionally thin over SQLAlchemy so the chat service,
+the agent loop and event consumer can stay focused on
 orchestration:
 
   - create a chat session on the user's first message and return its id
@@ -13,7 +13,7 @@ orchestration:
     ride-state ids (Requirements 7.1, 7.2 rely on this being scoped per
     chat_session_id).
 
-The number of messages kept as context defaults to 20 and is configurable via
+The number of messages kept as context defaults to 6 and is configurable via
 the CHAT_CONTEXT_MESSAGE_LIMIT environment variable.
 """
 
@@ -41,6 +41,10 @@ DEFAULT_CONTEXT_MESSAGE_LIMIT = 6
 # Never let an environment setting turn a long chat into unbounded model input.
 MAX_CONTEXT_MESSAGE_LIMIT = 6
 CONTEXT_MESSAGE_LIMIT_ENV = "CHAT_CONTEXT_MESSAGE_LIMIT"
+
+
+class ChatSessionOwnershipError(Exception):
+    """The requested chat session belongs to another supplied user ID."""
 
 
 def _context_message_limit() -> int:
@@ -114,6 +118,8 @@ class ChatRepository:
         Raises:
             LookupError: If a chat_session_id is provided but no such session
                 exists.
+            ChatSessionOwnershipError: If the existing session belongs to a
+                different user.
         """
         if chat_session_id is None:
             return await self.create_chat_session(user_id)
@@ -121,6 +127,12 @@ class ChatRepository:
         chat_session = await self.get_chat_session(chat_session_id)
         if chat_session is None:
             raise LookupError(f"Chat session {chat_session_id} not found")
+        # Check ownership before any history is read or a new message is saved.
+        # This guards session isolation; a client-supplied user_id is not auth.
+        if chat_session.user_id != user_id:
+            raise ChatSessionOwnershipError(
+                "Chat session does not belong to the supplied user"
+            )
         return chat_session
 
     async def add_message(

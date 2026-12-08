@@ -7,7 +7,8 @@ never talks to a provider's HTTP API directly.
 The Booking Service talks to the Mock Providers service for four things:
   - re-verifying the final price for a selected ride type (via GET /{provider}/quotes),
   - confirming a booking (via POST /{provider}/bookings, idempotent),
-  - fetching ride status after confirmation (via GET /{provider}/bookings/{id}/status), and
+  - fetching ride status after confirmation
+    (via GET /{provider}/bookings/{id}/status), and
   - cancelling a confirmed booking (via POST /{provider}/bookings/{id}/cancel).
 
 Requirements: 5.2 (re-verify final price), 5.4 (confirm with provider),
@@ -49,6 +50,10 @@ class ProviderError(Exception):
         self.provider = provider
         self.message = message
         super().__init__(f"[{provider}] {message}")
+
+
+class ProviderPriceExceededError(ProviderError):
+    """The provider price exceeded the price ceiling before booking."""
 
 
 @dataclass(frozen=True)
@@ -211,6 +216,7 @@ class ProviderClient:
         pickup_lng: float,
         dropoff_lat: float,
         dropoff_lng: float,
+        approved_price_ceiling: float,
         client: httpx.AsyncClient | None = None,
     ) -> ProviderBooking:
         """Confirm a booking with the provider, idempotent on idempotency_key.
@@ -244,6 +250,7 @@ class ProviderClient:
             "dropoff_lat": dropoff_lat,
             "dropoff_lng": dropoff_lng,
             "idempotency_key": idempotency_key,
+            "approved_price_ceiling": approved_price_ceiling,
         }
 
         body = await self._post_json(provider, url, json=payload, client=client)
@@ -391,6 +398,17 @@ class ProviderClient:
             logger.warning(
                 "✗ %s POST %s — HTTP %s", provider, url, exc.response.status_code
             )
+            if exc.response.status_code == 409:
+                try:
+                    detail = exc.response.json()["detail"]
+                    current_price = float(detail["current_price"])
+                    message = (
+                        f"Current price {current_price:.2f} "
+                        "exceeds approved ceiling"
+                    )
+                except (ValueError, TypeError, KeyError):
+                    message = "Current price exceeds approved ceiling"
+                raise ProviderPriceExceededError(provider, message) from exc
             raise ProviderError(
                 provider, f"request returned {exc.response.status_code}"
             ) from exc

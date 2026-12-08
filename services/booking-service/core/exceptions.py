@@ -33,8 +33,12 @@ class ConflictingBookingError(BookingError):
 
 
 class MissingCoordinatesError(BookingError):
-    """Raised when a provider action needs pickup/dropoff coordinates that are absent."""
+    """Raised when a provider action lacks pickup or dropoff coordinates."""
 
 
 class ProviderUnavailableError(BookingError):
     """Raised when an upstream provider call fails."""
+
+
+class ApprovedPriceExceededError(BookingError):
+    """The current provider price exceeds the human-approved ceiling."""

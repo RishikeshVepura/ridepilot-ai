@@ -12,6 +12,7 @@ core.exceptions, which the API layer maps to HTTP status codes.
 
 from __future__ import annotations
 
+import os
 import random
 
 from catalog.providers import (
@@ -20,6 +21,7 @@ from catalog.providers import (
     ProviderCatalog,
 )
 from core.exceptions import (
+    ApprovedPriceExceededError,
     BookingNotFoundError,
     RideTypeNotAvailableError,
     UnknownProviderError,
@@ -116,8 +118,25 @@ class ProviderService:
         if ride_type_config is None:
             raise RideTypeNotAvailableError(provider, req.ride_type)
 
+        existing = self.store.get_by_idempotency_key(req.idempotency_key)
+        if existing is not None:
+            if existing["final_price"] > req.approved_price_ceiling:
+                raise ApprovedPriceExceededError(
+                    existing["final_price"], req.approved_price_ceiling
+                )
+            return BookingResponse(
+                provider_booking_id=existing["provider_booking_id"],
+                provider=provider,
+                status="CONFIRMED",
+                ride_type=existing["ride_type"],
+                final_price=existing["final_price"],
+                pickup_eta_minutes=existing["pickup_eta_minutes"],
+            )
+
         # Price at booking time — fluctuates like a real final price.
         final_price = self._fluctuate_price(ride_type_config["base_price"])
+        if final_price > req.approved_price_ceiling:
+            raise ApprovedPriceExceededError(final_price, req.approved_price_ceiling)
         pickup_eta = self._fluctuate_eta(ride_type_config["base_pickup_eta"])
 
         record = self.store.create_booking(
@@ -195,7 +214,8 @@ class ProviderService:
         """Apply a random price fluctuation around a base price.
 
         Simulates real provider pricing that moves between fetches — a uniformly
-        random value within ±PRICE_FLUCTUATION of the base price.
+        random value within ±PRICE_FLUCTUATION of the base price. The
+        MOCK_PRICE_FLUCTUATION_ENABLED flag can keep prices at the base price.
 
         Args:
             base_price: The provider's base price in USD.
@@ -203,6 +223,10 @@ class ProviderService:
         Returns:
             A fluctuated price rounded to 2 decimal places.
         """
+        # Keep mock prices fixed when testing the booking flow without price changes.
+        if os.getenv("MOCK_PRICE_FLUCTUATION_ENABLED", "true").lower() == "false":
+            return round(base_price, 2)
+
         delta = base_price * PRICE_FLUCTUATION
         return round(random.uniform(base_price - delta, base_price + delta), 2)
 

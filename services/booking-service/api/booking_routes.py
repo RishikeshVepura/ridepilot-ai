@@ -22,6 +22,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from api.dependencies import get_booking_service
 from core.exceptions import (
+    ApprovedPriceExceededError,
     BookingError,
     BookingNotFoundError,
     ConfirmationNotExplicitError,
@@ -44,6 +45,7 @@ router = APIRouter(prefix="/bookings", tags=["bookings"])
 
 # Maps each domain exception to the HTTP status code the API should return.
 _STATUS_BY_EXCEPTION: list[tuple[type[BookingError], int]] = [
+    (ApprovedPriceExceededError, 409),
     (BookingNotFoundError, 404),
     (ConfirmationNotExplicitError, 422),
     (InvalidBookingStatusError, 409),
@@ -89,6 +91,17 @@ async def verify_booking(
     """Re-verify the final price with the provider (Requirements 5.2, 5.3)."""
     try:
         return await service.verify_booking(booking_id)
+    except BookingError as exc:
+        raise _to_http_exception(exc) from exc
+
+
+@router.get("/{booking_id}", response_model=BookingOut)
+async def get_booking(
+    booking_id: uuid.UUID,
+    service: BookingService = Depends(get_booking_service),
+) -> BookingOut:
+    try:
+        return await service.get_booking(booking_id)
     except BookingError as exc:
         raise _to_http_exception(exc) from exc
 

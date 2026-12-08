@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from api.dependencies import get_provider_service
 from core.exceptions import (
+    ApprovedPriceExceededError,
     BookingNotFoundError,
     ProviderServiceError,
     RideTypeNotAvailableError,
@@ -30,6 +31,7 @@ router = APIRouter()
 
 # Maps each domain exception to the HTTP status code the API should return.
 _STATUS_BY_EXCEPTION: list[tuple[type[ProviderServiceError], int]] = [
+    (ApprovedPriceExceededError, 409),
     (UnknownProviderError, 404),
     (BookingNotFoundError, 404),
     (RideTypeNotAvailableError, 400),
@@ -45,6 +47,15 @@ def _to_http_exception(exc: ProviderServiceError) -> HTTPException:
     Returns:
         An HTTPException with the mapped status code (500 as a safe default).
     """
+    if isinstance(exc, ApprovedPriceExceededError):
+        return HTTPException(
+            status_code=409,
+            detail={
+                "reason": "approved_price_exceeded",
+                "current_price": exc.current_price,
+                "approved_price_ceiling": exc.approved_ceiling,
+            },
+        )
     for exc_type, status_code in _STATUS_BY_EXCEPTION:
         if isinstance(exc, exc_type):
             return HTTPException(status_code=status_code, detail=str(exc))

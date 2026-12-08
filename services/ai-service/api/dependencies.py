@@ -1,8 +1,8 @@
 """FastAPI dependency providers for the AI Service.
 
-Wires the layers together: a per-request database session, plus the process-wide
-service singletons (they are stateless aside from the shared stream publisher /
-event bus, so one instance each is reused across requests).
+Wires the layers together: a per-request database session and the shared chat,
+LLM, and event services. The chat service opens a separate database session for
+the response stream, which may outlive the request-scoped dependency.
 """
 
 from __future__ import annotations
@@ -13,14 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.database import database
 from infra.stream_publisher import stream_publisher
+from services.chat_service import ChatService
 from services.event_service import EventService
-from services.llm_service import LLMService
-from services.responder import ChatResponder
 
 # Service singletons. All share the one stream publisher (and thus the one event
 # bus) so events they push reach the connected SSE streams.
-_llm_service = LLMService(stream_publisher)
-_chat_responder = ChatResponder(_llm_service, stream_publisher)
+_chat_service = ChatService(stream_publisher, database.session_factory)
 _event_service = EventService(stream_publisher)
 
 
@@ -34,9 +32,9 @@ async def get_session() -> AsyncIterator[AsyncSession]:
         yield session
 
 
-def get_chat_responder() -> ChatResponder:
-    """Return the shared chat responder (live LLM + stub seam)."""
-    return _chat_responder
+def get_chat_service() -> ChatService:
+    """Return the service that prepares and streams chat turns."""
+    return _chat_service
 
 
 def get_event_service() -> EventService:

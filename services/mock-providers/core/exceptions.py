@@ -37,3 +37,15 @@ class BookingNotFoundError(ProviderServiceError):
     def __init__(self, provider_booking_id: str) -> None:
         super().__init__("Booking not found")
         self.provider_booking_id = provider_booking_id
+
+
+class ApprovedPriceExceededError(ProviderServiceError):
+    """Current booking price exceeds the user's approved ceiling."""
+
+    def __init__(self, current_price: float, approved_ceiling: float) -> None:
+        self.current_price = current_price
+        self.approved_ceiling = approved_ceiling
+        super().__init__(
+            f"Current price {current_price:.2f} exceeds approved price "
+            f"{approved_ceiling:.2f}"
+        )

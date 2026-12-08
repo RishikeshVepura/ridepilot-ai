@@ -33,8 +33,17 @@ HARD_MAX_TOKENS_PER_CALL = 256
 DEFAULT_GEMINI_TEMPERATURE = 1.0
 DEFAULT_OLLAMA_TEMPERATURE = 0.3
 LLM_REQUEST_TIMEOUT_SECONDS = 30
-MAX_TOOL_ROUNDS = 4
-MAX_TOOL_CALLS_PER_ROUND = 3
+def _bounded_budget(name: str, default: int, maximum: int) -> int:
+    """Read a positive turn budget without allowing an unbounded loop."""
+    try:
+        value = int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+    return min(value, maximum) if value > 0 else default
+
+
+MAX_TOOL_ROUNDS = _bounded_budget("AI_MAX_TOOL_ROUNDS", 8, 16)
+MAX_TOOL_CALLS_PER_ROUND = _bounded_budget("AI_MAX_TOOL_CALLS_PER_ROUND", 3, 5)
 MAX_TOOL_RESULT_CHARS = 2_000
 
 

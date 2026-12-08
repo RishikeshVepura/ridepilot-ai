@@ -16,10 +16,11 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from api.chat_routes import router as chat_router
+from api.approval_routes import router as approval_router
 from api.event_routes import router as internal_events_router
 from core.obs import configure_langfuse, shutdown_langfuse
 from db.database import database
-from services.llm_service import llm_status
+from core.llm_config import load_llm_settings
 
 # Logging verbosity for the service. INFO shows the per-turn assistant activity
 # (tool/API calls, responses, final replies); set LOG_LEVEL=DEBUG for more.
@@ -130,6 +131,7 @@ app.add_middleware(
 )
 
 app.include_router(chat_router)
+app.include_router(approval_router)
 app.include_router(internal_events_router)
 
 
@@ -140,9 +142,11 @@ def health():
 
 @app.get("/api/llm-status")
 def llm_status_endpoint():
-    """Report whether the AI Service is using a live LLM or the stub.
-
-    Confirms mode (live/stub), the model and endpoint in use, and whether an API
-    key is set — without exposing the key.
-    """
-    return llm_status()
+    """Report model configuration without exposing the provider secret."""
+    settings = load_llm_settings()
+    return {
+        "mode": "live" if settings.enabled else "unavailable",
+        "model": settings.model if settings.enabled else None,
+        "provider": settings.provider,
+        "api_key_configured": settings.api_key is not None,
+    }

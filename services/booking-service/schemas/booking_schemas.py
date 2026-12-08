@@ -54,6 +54,8 @@ class ConfirmBookingRequest(BaseModel):
 
     confirmed: bool = False
     idempotency_key: str | None = None
+    approved_price_ceiling: float = Field(gt=0, allow_inf_nan=False)
+    verification_version: uuid.UUID
 
 
 class BookingOut(BaseModel):
@@ -87,6 +89,7 @@ class BookingOut(BaseModel):
 
     created_at: datetime
     updated_at: datetime
+    verification_version: uuid.UUID | None = None
 
 
 class VerifyBookingResponse(BaseModel):

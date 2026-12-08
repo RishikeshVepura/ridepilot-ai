@@ -11,14 +11,14 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class Location(BaseModel):
     """A geographic coordinate sent by the frontend (e.g. current GPS)."""
 
-    lat: float
-    lng: float
+    lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    lng: float = Field(ge=-180, le=180, allow_inf_nan=False)
 
 
 class ChatMessageRequest(BaseModel):
@@ -30,12 +30,29 @@ class ChatMessageRequest(BaseModel):
     coordinates when they choose to use their current location as pickup.
     """
 
-    user_id: str
+    user_id: str = Field(min_length=1)
     chat_session_id: uuid.UUID | None = None
     # Bound user-controlled prompt size before it is stored and replayed into
     # later model turns. This is a cost/quota guardrail as well as input hygiene.
     message: str = Field(min_length=1, max_length=2_000)
     location: Location | None = None
+
+    @field_validator("user_id")
+    @classmethod
+    def normalize_user_id(cls, value: str) -> str:
+        """Store one canonical ID and reject whitespace-only identities."""
+        user_id = value.strip()
+        if not user_id:
+            raise ValueError("user_id must not be blank")
+        return user_id
+
+    @field_validator("message")
+    @classmethod
+    def require_message_text(cls, value: str) -> str:
+        """Reject blank turns without changing the text sent to the model."""
+        if not value.strip():
+            raise ValueError("message must not be blank")
+        return value
 
 
 class ChatMessageOut(BaseModel):

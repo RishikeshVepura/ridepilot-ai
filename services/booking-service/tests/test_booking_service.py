@@ -15,6 +15,7 @@ sys.path.insert(0, str(SERVICE_ROOT))
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 
 from core.exceptions import (
+    ApprovedPriceExceededError,
     ConfirmationNotExplicitError,
     ConflictingBookingError,
 )
@@ -49,6 +50,8 @@ class FakeBookingRepository:
                     instance.updated_at = now
                 self.bookings[instance.id] = instance
             elif isinstance(instance, BookingEvent):
+                if instance.id is None:
+                    instance.id = uuid.uuid4()
                 self.events.append(instance)
         self.pending.clear()
 
@@ -61,6 +64,18 @@ class FakeBookingRepository:
 
     async def get_by_id(self, booking_id: uuid.UUID) -> Booking | None:
         return self.bookings.get(booking_id)
+
+    async def get_locked(self, booking_id: uuid.UUID) -> Booking | None:
+        return self.bookings.get(booking_id)
+
+    async def latest_verification_id(self, booking_id: uuid.UUID) -> uuid.UUID | None:
+        for event in reversed(self.events):
+            if (
+                event.booking_id == booking_id
+                and event.event_type == "FINAL_PRICE_VERIFIED"
+            ):
+                return event.id
+        return None
 
     async def next_event_sequence(self, booking_id: uuid.UUID) -> int:
         return 1 + sum(event.booking_id == booking_id for event in self.events)
@@ -126,6 +141,14 @@ class BookingServiceTests(unittest.IsolatedAsyncioTestCase):
         values.update(overrides)
         return await self.service.create_booking(CreateBookingRequest(**values))
 
+    async def _verified_request(self, booking: Booking) -> ConfirmBookingRequest:
+        verification = await self.service.verify_booking(booking.id)
+        return ConfirmBookingRequest(
+            confirmed=True,
+            approved_price_ceiling=verification.final_price,
+            verification_version=verification.booking.verification_version,
+        )
+
     async def test_create_and_verify_booking_records_price_change(self) -> None:
         booking = await self._create_booking()
 
@@ -147,7 +170,12 @@ class BookingServiceTests(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(ConfirmationNotExplicitError):
             await self.service.confirm_booking(
-                booking.id, ConfirmBookingRequest(confirmed=False)
+                booking.id,
+                ConfirmBookingRequest(
+                    confirmed=False,
+                    approved_price_ceiling=27.5,
+                    verification_version=uuid.uuid4(),
+                ),
             )
 
         self.assertEqual(self.provider.confirm_calls, 0)
@@ -155,7 +183,7 @@ class BookingServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_confirm_is_idempotent_after_provider_confirmation(self) -> None:
         booking = await self._create_booking()
-        request = ConfirmBookingRequest(confirmed=True)
+        request = await self._verified_request(booking)
 
         first = await self.service.confirm_booking(booking.id, request)
         replay = await self.service.confirm_booking(booking.id, request)
@@ -167,23 +195,36 @@ class BookingServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(booking.idempotency_key, f"booking-{booking.id}")
         self.assertEqual(
             [event.event_type for event in self.repository.events],
-            ["BOOKING_CREATED", "BOOKING_CONFIRMED"],
+            ["BOOKING_CREATED", "FINAL_PRICE_VERIFIED", "BOOKING_CONFIRMED"],
         )
 
     async def test_confirm_rejects_an_active_provider_conflict(self) -> None:
         booking = await self._create_booking()
+        request = await self._verified_request(booking)
         self.repository.conflicting_booking_id = uuid.uuid4()
 
         with self.assertRaises(ConflictingBookingError):
             await self.service.confirm_booking(
-                booking.id, ConfirmBookingRequest(confirmed=True)
+                booking.id, request
             )
 
         self.assertEqual(self.provider.confirm_calls, 0)
 
+    async def test_confirm_rejects_price_above_approved_ceiling(self) -> None:
+        booking = await self._create_booking()
+        request = await self._verified_request(booking)
+        request.approved_price_ceiling = 25.00
+
+        with self.assertRaises(ApprovedPriceExceededError):
+            await self.service.confirm_booking(booking.id, request)
+
+        self.assertEqual(self.provider.confirm_calls, 0)
+        self.assertEqual(booking.status, BookingStatus.FINAL_PRICE_VERIFIED.value)
+
     async def test_cancel_confirmed_booking_notifies_provider_and_records_event(self) -> None:
         booking = await self._create_booking()
-        await self.service.confirm_booking(booking.id, ConfirmBookingRequest(confirmed=True))
+        request = await self._verified_request(booking)
+        await self.service.confirm_booking(booking.id, request)
 
         cancelled = await self.service.cancel_booking(booking.id)
 
