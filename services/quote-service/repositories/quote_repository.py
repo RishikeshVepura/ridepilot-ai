@@ -3,7 +3,7 @@
 The :class:`QuoteRepository` is the ONLY place that issues database queries for
 quote sessions, quotes, and quote events. It contains no business rules — just
 reads, writes, and transaction control over a single :class:`AsyncSession`. The
-service and the monitor worker compose these methods to implement use cases.
+service composes these methods to implement use cases.
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from models.quote_models import (
     Quote,
     QuoteEvent,
     QuoteSession,
-    QuoteSessionStatus,
 )
 
 
@@ -71,15 +70,6 @@ class QuoteRepository:
         await self.session.execute(
             delete(Quote).where(Quote.quote_session_id == session_id)
         )
-
-    async def list_monitoring_sessions(self) -> list[QuoteSession]:
-        """Return all sessions currently in MONITORING status."""
-        result = await self.session.execute(
-            select(QuoteSession).where(
-                QuoteSession.status == QuoteSessionStatus.MONITORING.value
-            )
-        )
-        return list(result.scalars().all())
 
     async def flush(self) -> None:
         """Flush pending changes so server defaults / ids are populated."""

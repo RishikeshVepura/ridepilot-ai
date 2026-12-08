@@ -11,43 +11,9 @@ messages.
 from __future__ import annotations
 
 import uuid
-from typing import Any, Literal
+from typing import Any
 
-from pydantic import BaseModel, Field
-
-
-class QuoteDeltaChange(BaseModel):
-    """One changed (provider, ride_type) entry inside a QUOTE_DELTA event.
-
-    Mirrors the change shape produced by the Quote Service monitoring worker
-    (see quote-service compute_changes). ``old_*`` fields are None for a
-    newly-appeared option; ``new_*`` fields are None for an option that
-    disappeared. Prices/ETAs are otherwise the rounded current values.
-    """
-
-    provider: str
-    ride_type: str
-    old_price: float | None = None
-    new_price: float | None = None
-    old_pickup_eta_minutes: int | None = None
-    new_pickup_eta_minutes: int | None = None
-
-
-class QuoteDeltaEvent(BaseModel):
-    """Envelope for a QUOTE_DELTA event posted to /internal/events.
-
-    Published by the Quote Service monitoring worker when a session's quotes
-    change (Requirement 3.2). ``chat_session_id`` may be None when the originating
-    quote session is not linked to a chat session, in which case there is no SSE
-    stream to route to and the event is a no-op. ``quote_session_id`` is accepted
-    as a free-form string since it is not used for routing.
-    """
-
-    event_type: Literal["QUOTE_DELTA"]
-    user_id: str
-    chat_session_id: uuid.UUID | None = None
-    quote_session_id: str | None = None
-    changes: list[QuoteDeltaChange] = Field(default_factory=list)
+from pydantic import BaseModel
 
 
 class BookingEventEnvelope(BaseModel):

@@ -7,14 +7,14 @@ hardcoded fallback so credentials are never baked into the source tree.
 
 Everything is wrapped in a :class:`Database` class so the engine, session
 factory, and schema bootstrap share one configured instance. A module-level
-singleton :data:`database` is created for the app and the background worker to
-share.
+singleton :data:`database` is created for the app.
 """
 
 from __future__ import annotations
 
 import os
 
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
@@ -42,8 +42,7 @@ class Database:
     """Owns the async engine, session factory, and schema bootstrap.
 
     Construct once (see the module-level :data:`database` singleton) and share
-    across the request handlers and the background monitor so a single
-    connection pool is used service-wide.
+    across request handlers so a single connection pool is used service-wide.
     """
 
     def __init__(self, database_url: str | None = None) -> None:
@@ -68,18 +67,25 @@ class Database:
         )
 
     async def init_db(self) -> None:
-        """Create all Quote Service tables if they do not already exist.
+        """Create Quote Service tables and migrate legacy monitoring sessions.
 
         Imports the models module for its side effect of registering every table
         on ``Base.metadata`` before issuing the create call. Safe to run on every
-        startup — existing tables are left untouched.
+        startup. The status update is idempotent and leaves historical quote
+        events intact.
         """
         # Imported for its side effect of registering models on Base.metadata.
         import models.quote_models  # noqa: F401
 
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            await conn.execute(
+                text(
+                    "UPDATE quote_sessions SET status = 'QUOTES_READY' "
+                    "WHERE status = 'MONITORING'"
+                )
+            )
 
 
-# Shared singleton used by the app (via api.dependencies) and the monitor worker.
+# Shared singleton used by the app (via api.dependencies).
 database = Database()

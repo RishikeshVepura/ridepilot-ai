@@ -134,7 +134,7 @@ class QuoteService:
         providers' quotes are still stored so the caller gets partial results.
         Previously stored quotes for the session are cleared so the stored set
         always reflects the latest fetch. On success the session moves to
-        MONITORING and a QUOTE_SNAPSHOT event captures the full set.
+        QUOTES_READY and a QUOTE_SNAPSHOT event captures the full set.
         (Requirements 2.1, 2.2)
 
         Args:
@@ -246,8 +246,8 @@ class QuoteService:
 
         await self.repository.flush()
 
-        # Record a snapshot of the full fetched set. Move to MONITORING so the
-        # background worker can begin refreshing prices for this session.
+        # Record a snapshot of the full fetched set. Quotes change only when an
+        # explicit fetch is requested; no background refresh runs.
         self.repository.add(
             QuoteEvent(
                 quote_session_id=session.id,
@@ -272,7 +272,7 @@ class QuoteService:
             )
         )
 
-        session.status = QuoteSessionStatus.MONITORING.value
+        session.status = QuoteSessionStatus.QUOTES_READY.value
         await self.repository.commit()
 
         await self.repository.refresh(session)
@@ -291,7 +291,7 @@ class QuoteService:
         """Record the user's selection of a specific quote.
 
         Sets the session status to QUOTE_SELECTED and records a QUOTE_SELECTED
-        event referencing the chosen quote. Monitoring continues after selection.
+        event referencing the chosen quote.
         (Requirement 4.1)
 
         Args:
@@ -350,7 +350,7 @@ class QuoteService:
         )
 
     async def cancel_session(self, session_id: uuid.UUID) -> QuoteSession:
-        """Cancel a quote session, stopping it from being monitored.
+        """Cancel a quote session.
 
         Marks the session CANCELLED and records a SESSION_CANCELLED event.
         Cancelling an already-cancelled session is a no-op that returns the

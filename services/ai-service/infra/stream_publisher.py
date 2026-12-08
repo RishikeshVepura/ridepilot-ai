@@ -2,9 +2,7 @@
 
 A thin, typed wrapper over the per-session :class:`EventBus`. Every server-pushed
 event the frontend can receive on its ``GET /api/stream/...`` connection is
-produced through one of these methods, so the exact event shapes live in one
-place instead of being scattered as ad-hoc ``event_bus.publish({...})`` calls
-across the LLM loop, the stub responder, and the internal-event consumer.
+produced through one of these methods, so event shapes stay in one place.
 
 Each method resolves the ``(user_id, chat_session_id)`` stream key and fans the
 event out to every subscriber on that session. Publishing to a session with no
@@ -100,22 +98,6 @@ class StreamPublisher:
         key = make_session_key(user_id, chat_session_id)
         await self._bus.publish(
             key, {"type": "booking_created", "booking_id": str(booking_id)}
-        )
-
-    async def push_quote_update(
-        self, user_id: str, chat_session_id: uuid.UUID, changes: list[dict]
-    ) -> None:
-        """Push a silent ``quote_update`` (card refresh) for a QUOTE_DELTA."""
-        key = make_session_key(user_id, chat_session_id)
-        await self._bus.publish(key, {"type": "quote_update", "changes": changes})
-
-    async def push_ai_notification(
-        self, user_id: str, chat_session_id: uuid.UUID, message: str
-    ) -> None:
-        """Push an interrupting ``ai_notification`` message to the session."""
-        key = make_session_key(user_id, chat_session_id)
-        await self._bus.publish(
-            key, {"type": "ai_notification", "message": message}
         )
 
     async def push_booking_update(

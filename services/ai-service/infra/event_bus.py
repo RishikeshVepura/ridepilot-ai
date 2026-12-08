@@ -15,10 +15,9 @@ connected SSE clients. It is a tiny in-process publish/subscribe broker keyed by
   - Producers call :meth:`EventBus.publish` to fan an event out to every queue
     currently subscribed for that session key.
 
-Producers today are the chat message handler (task 6.2), which streams ``token``
-and ``done`` events for the current turn; the same bus is reused by the event
-consumer (task 6.4) to push ``quote_update``, ``ai_notification``,
-``booking_update`` and ``ride_status`` events arriving on ``/internal/events``.
+Successful chat tools publish route, quote, and booking snapshots. The booking
+event consumer publishes ``booking_update`` and ``ride_status`` events.
+Chat reply tokens use the POST response stream directly.
 
 The implementation is deliberately in-memory and single-process — adequate for
 the MVP (design section 11). The publish/subscribe surface is kept narrow so it

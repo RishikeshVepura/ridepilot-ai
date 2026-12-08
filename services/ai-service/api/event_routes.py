@@ -15,9 +15,9 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_event_service, get_session
-from schemas.event_schemas import BookingEventEnvelope, QuoteDeltaEvent
+from schemas.event_schemas import BookingEventEnvelope
 from services.event_service import EventService
-from services.notifications import BOOKING_EVENT_TYPES, QUOTE_DELTA_EVENT_TYPE
+from services.booking_notifications import BOOKING_EVENT_TYPES
 
 logger = logging.getLogger("ai-service.events")
 
@@ -32,11 +32,8 @@ async def receive_internal_event(
 ) -> dict:
     """Receive a background event from the Quote/Booking services and route it.
 
-    Dispatches on ``event_type``: QUOTE_DELTA events and recognized booking events
-    are validated against the matching Pydantic envelope and handed to the event
-    service. The body is untrusted; a malformed body for a known type is rejected
-    with 422. Unknown/unsupported event types are accepted but ignored so a future
-    producer cannot break this endpoint.
+    Recognized booking events are validated and handed to the event service.
+    The body is untrusted; malformed known events receive 422.
 
     Returns:
         ``{"status": "accepted"}`` when an event was handled, or
@@ -57,14 +54,6 @@ async def receive_internal_event(
         )
 
     event_type = payload.get("event_type")
-
-    if event_type == QUOTE_DELTA_EVENT_TYPE:
-        try:
-            quote_event = QuoteDeltaEvent.model_validate(payload)
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        await event_service.handle_quote_delta(quote_event, db)
-        return {"status": "accepted"}
 
     if event_type in BOOKING_EVENT_TYPES:
         try:

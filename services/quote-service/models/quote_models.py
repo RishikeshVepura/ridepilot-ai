@@ -28,7 +28,7 @@ class QuoteSessionStatus(str, enum.Enum):
 
     CREATED = "CREATED"
     FETCHING_QUOTES = "FETCHING_QUOTES"
-    MONITORING = "MONITORING"
+    QUOTES_READY = "QUOTES_READY"
     QUOTE_SELECTED = "QUOTE_SELECTED"
     EXPIRED = "EXPIRED"
     CANCELLED = "CANCELLED"
@@ -37,19 +37,12 @@ class QuoteSessionStatus(str, enum.Enum):
 class QuoteEventType(str, enum.Enum):
     """Types of events recorded against a quote session.
 
-    The first group (snapshots, deltas, ranking changes, availability, expiry)
-    comes from the design document and is produced primarily by quote fetching
-    and the monitoring worker. The lifecycle group records meaningful session
-    actions (created, a quote selected, session cancelled) so the session's
-    history is captured end to end.
+    Quote snapshots and provider availability are recorded during an on-demand
+    fetch. Lifecycle events capture creation, selection, and cancellation.
     """
 
     QUOTE_SNAPSHOT = "QUOTE_SNAPSHOT"
-    QUOTE_DELTA = "QUOTE_DELTA"
-    NEW_CHEAPEST = "NEW_CHEAPEST"
-    NEW_FASTEST = "NEW_FASTEST"
     PROVIDER_UNAVAILABLE = "PROVIDER_UNAVAILABLE"
-    QUOTE_EXPIRED = "QUOTE_EXPIRED"
 
     # Session lifecycle events.
     SESSION_CREATED = "SESSION_CREATED"

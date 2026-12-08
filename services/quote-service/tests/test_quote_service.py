@@ -142,7 +142,7 @@ class QuoteServiceTests(unittest.IsolatedAsyncioTestCase):
         with patch("services.quote_service.get_all_adapters", return_value=adapters):
             response = await self.service.fetch_quotes(session.id)
 
-        self.assertEqual(response.session.status, QuoteSessionStatus.MONITORING.value)
+        self.assertEqual(response.session.status, QuoteSessionStatus.QUOTES_READY.value)
         self.assertEqual([quote.provider for quote in response.quotes], ["uber"])
         self.assertEqual(response.unavailable_providers, ["lyft"])
         self.assertEqual(self.repository.deleted_session_ids, [session.id])
