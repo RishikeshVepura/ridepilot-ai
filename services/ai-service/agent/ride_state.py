@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from tools.context import ToolContext
+from tools.context import RideTurnContext
 from tools.quote import get_quote_session
 
 
-async def build_ride_state_block(ctx: ToolContext) -> str:
+async def build_ride_state_block(ride_turn_context: RideTurnContext) -> str:
     """Summarize authoritative quote and booking state for the model.
 
     A failed quote lookup stays a best-effort context failure. It must not claim
@@ -18,15 +18,18 @@ async def build_ride_state_block(ctx: ToolContext) -> str:
     )
     lines = [header]
 
-    if ctx.quote_session_id is None and ctx.booking_id is None:
-        gps = "available" if ctx.pickup_lat is not None else "not shared"
+    if (
+        ride_turn_context.quote_session_id is None
+        and ride_turn_context.booking_id is None
+    ):
+        gps = "available" if ride_turn_context.pickup_lat is not None else "not shared"
         lines.append("- No active ride search and no booking yet.")
         lines.append(f"- User GPS pickup this turn: {gps}.")
         return "\n".join(lines)
 
-    if ctx.quote_session_id is not None:
+    if ride_turn_context.quote_session_id is not None:
         try:
-            detail = await get_quote_session(ctx.quote_session_id)
+            detail = await get_quote_session(ride_turn_context.quote_session_id)
         except Exception:  # noqa: BLE001 - context lookup is best effort
             detail = {"success": False}
 
@@ -38,7 +41,9 @@ async def build_ride_state_block(ctx: ToolContext) -> str:
             dropoff = session.get("dropoff_address") or "(set)"
             status = session.get("status") or "unknown"
             fetched = "yes" if quotes else "no"
-            lines.append(f"- Active ride search: yes (id {ctx.quote_session_id}).")
+            lines.append(
+                f"- Active ride search: yes (id {ride_turn_context.quote_session_id})."
+            )
             lines.append(f"- Pickup: {pickup}")
             lines.append(f"- Dropoff: {dropoff}")
             lines.append(f"- Search status: {status}")
@@ -69,22 +74,22 @@ async def build_ride_state_block(ctx: ToolContext) -> str:
                         f'    • provider="{provider}", ride_type="{ride_type}" '
                         f"({price_str}, pickup {eta_str})"
                     )
-            if status == "QUOTE_SELECTED" and ctx.booking_id is None:
+            if status == "QUOTE_SELECTED" and ride_turn_context.booking_id is None:
                 lines.append(
                     "- A quote is SELECTED but no booking exists yet. The ride "
                     "has not been booked."
                 )
         else:
             lines.append(
-                f"- Active ride search: yes (id {ctx.quote_session_id}); live "
+                f"- Active ride search: yes (id {ride_turn_context.quote_session_id}); live "
                 "details are momentarily unavailable, but a pickup and dropoff "
                 "are already set — do not re-ask for the location."
             )
 
     lines.append(
-        f"- Active booking: yes (id {ctx.booking_id}). Check the recorded "
+        f"- Active booking: yes (id {ride_turn_context.booking_id}). Check the recorded "
         "approval and confirmation state before claiming the ride is booked."
-        if ctx.booking_id is not None
+        if ride_turn_context.booking_id is not None
         else "- Booking: none yet."
     )
     return "\n".join(lines)

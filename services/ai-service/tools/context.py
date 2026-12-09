@@ -1,4 +1,4 @@
-"""Trusted tool context and result helpers."""
+"""Ride turn context and tool result helpers."""
 
 from __future__ import annotations
 
@@ -9,11 +9,11 @@ from typing import Any
 
 
 @dataclass(frozen=True)
-class ToolContext:
-    """Trusted identity + ride state carried into the tool-calling seam.
+class RideTurnContext:
+    """Chat identity and ride state for one message's agent turn.
 
     Built in ChatService from the validated request and stored chat links, then
-    passed to the agent loop. IDs never come from model output. ``user_id`` is
+    passed to tool execution. IDs never come from model output. ``user_id`` is
     client-supplied in this MVP, so this context does not authenticate a user.
     Optional location is the GPS pickup sent with this turn.
 

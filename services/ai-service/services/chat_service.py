@@ -22,7 +22,7 @@ from infra.stream_publisher import StreamPublisher
 from models.chat_models import MessageRole
 from repositories.chat_repository import ChatRepository
 from schemas.chat_schemas import ChatMessageRequest, ConversationContext
-from tools.context import ToolContext
+from tools.context import RideTurnContext
 from tools.registry import TOOL_SCHEMAS
 
 logger = logging.getLogger("ai-service.chat")
@@ -36,7 +36,7 @@ class PreparedChatTurn:
     is_new_session: bool
     context: ConversationContext
     user_message: str
-    tool_context: ToolContext
+    ride_turn_context: RideTurnContext
 
 
 class ChatService:
@@ -67,9 +67,9 @@ class ChatService:
         context = await repo.load_context(chat_session.id)
         await repo.add_message(chat_session.id, MessageRole.USER, request.message)
 
-        # The validated request supplies user identity; the database supplies
-        # ride links. Neither value is taken from model-generated arguments.
-        tool_context = ToolContext(
+        # Rebuild this for each message from its location and the session's saved
+        # ride links. Model-generated arguments supply none of these IDs.
+        ride_turn_context = RideTurnContext(
             user_id=request.user_id,
             chat_session_id=chat_session.id,
             quote_session_id=context.quote_session_id,
@@ -82,7 +82,7 @@ class ChatService:
             is_new_session=request.chat_session_id is None,
             context=context,
             user_message=request.message,
-            tool_context=tool_context,
+            ride_turn_context=ride_turn_context,
         )
 
     async def stream_reply(
@@ -91,16 +91,16 @@ class ChatService:
         """Run the turn and yield its browser event followed by visible reply."""
         # The stream can outlive the request-scoped database dependency.
         async with self.session_factory() as db:
-            ride_state = await build_ride_state_block(turn.tool_context)
+            ride_state = await build_ride_state_block(turn.ride_turn_context)
             messages = build_messages(turn.context, turn.user_message, ride_state)
             decision: dict[str, Any] | None = None
-            if turn.tool_context.booking_id is not None:
+            if turn.ride_turn_context.booking_id is not None:
                 from services.approval_service import ApprovalService
 
                 decision = await ApprovalService(db).latest_decision(
                     chat_session_id=turn.chat_session_id,
-                    user_id=turn.tool_context.user_id,
-                    booking_id=turn.tool_context.booking_id,
+                    user_id=turn.ride_turn_context.user_id,
+                    booking_id=turn.ride_turn_context.booking_id,
                 )
                 if decision is not None:
                     # The model sees the recorded decision but never its token.
@@ -115,7 +115,7 @@ class ChatService:
                             ),
                         },
                     )
-            executor = ToolExecutor(turn.tool_context, db, self.publisher)
+            executor = ToolExecutor(turn.ride_turn_context, db, self.publisher)
             activity_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
             async def on_activity(event: dict[str, Any]) -> None:
@@ -138,7 +138,7 @@ class ChatService:
                 },
             ) as observation:
                 with propagate_attributes(
-                    user_id=turn.tool_context.user_id,
+                    user_id=turn.ride_turn_context.user_id,
                     session_id=str(turn.chat_session_id),
                     trace_name="ridepilot.ai-turn",
                     tags=["ridepilot", loop.settings.provider],

@@ -6,7 +6,7 @@ import math
 import uuid
 from typing import Any
 
-from tools.context import ToolContext, _err
+from tools.context import RideTurnContext, _err
 from tools.booking import (
     cancel_booking,
     confirm_booking,
@@ -254,7 +254,7 @@ _BOOKING_ACTIONS = {
 
 
 def validate_tool_call(
-    name: str, arguments: dict[str, Any], ctx: ToolContext
+    name: str, arguments: dict[str, Any], ride_turn_context: RideTurnContext
 ) -> dict[str, Any]:
     """Validate model fields and inject only server-owned identity and IDs."""
     schema = _SCHEMAS_BY_NAME.get(name)
@@ -284,39 +284,48 @@ def validate_tool_call(
         if not arguments.get("dropoff_address"):
             raise ValueError("dropoff_address is required to start a ride search")
         if not arguments.get("pickup_address") and (
-            ctx.pickup_lat is None or ctx.pickup_lng is None
+            ride_turn_context.pickup_lat is None or ride_turn_context.pickup_lng is None
         ):
             raise ValueError("a pickup address or current GPS location is required")
-        kwargs.update(user_id=ctx.user_id, chat_session_id=ctx.chat_session_id)
-        if ctx.pickup_lat is not None and ctx.pickup_lng is not None:
-            kwargs.update(pickup_lat=ctx.pickup_lat, pickup_lng=ctx.pickup_lng)
+        kwargs.update(
+            user_id=ride_turn_context.user_id,
+            chat_session_id=ride_turn_context.chat_session_id,
+        )
+        if (
+            ride_turn_context.pickup_lat is not None
+            and ride_turn_context.pickup_lng is not None
+        ):
+            kwargs.update(
+                pickup_lat=ride_turn_context.pickup_lat,
+                pickup_lng=ride_turn_context.pickup_lng,
+            )
     elif name in _QUOTE_ACTIONS:
-        if ctx.quote_session_id is None:
+        if ride_turn_context.quote_session_id is None:
             raise ValueError("there is no active quote session")
-        kwargs["quote_session_id"] = ctx.quote_session_id
+        kwargs["quote_session_id"] = ride_turn_context.quote_session_id
     elif name == "create_booking":
-        if ctx.quote_session_id is None:
+        if ride_turn_context.quote_session_id is None:
             raise ValueError("there is no active quote session to book")
         kwargs.update(
-            user_id=ctx.user_id,
-            chat_session_id=ctx.chat_session_id,
-            quote_session_id=ctx.quote_session_id,
+            user_id=ride_turn_context.user_id,
+            chat_session_id=ride_turn_context.chat_session_id,
+            quote_session_id=ride_turn_context.quote_session_id,
         )
     elif name in _BOOKING_ACTIONS:
-        if ctx.booking_id is None:
+        if ride_turn_context.booking_id is None:
             raise ValueError("there is no active booking")
-        kwargs["booking_id"] = ctx.booking_id
+        kwargs["booking_id"] = ride_turn_context.booking_id
     return kwargs
 
 
 async def execute_tool(
-    name: str, arguments: dict[str, Any], ctx: ToolContext,
+    name: str, arguments: dict[str, Any], ride_turn_context: RideTurnContext,
     *, approved_price_ceiling: float | None = None,
     verification_version: uuid.UUID | str | None = None,
 ) -> dict[str, Any]:
     """Execute a validated action and return a result envelope."""
     try:
-        kwargs = validate_tool_call(name, arguments, ctx)
+        kwargs = validate_tool_call(name, arguments, ride_turn_context)
     except ValueError as exc:
         return _err(name, str(exc), failure_kind="invalid_request")
     if name == "request_human_input":
