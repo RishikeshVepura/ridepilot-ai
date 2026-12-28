@@ -219,3 +219,9 @@ tail -f services/ai-service/logs/ai-service.log
 
 - [Langfuse observability](docs/langfuse-observability.md) — AI turn, LLM
   generation, and tool-call tracing architecture and operations.
+- [Location resolution and confirmed routes](docs/location-resolution-design.md) —
+  proposed design for GPS pickup, Geoapify place search, candidate selection,
+  route confirmation, and backend quote gating. Not implemented yet.
+- [Location resolution implementation contract](docs/location-resolution-implementation.md) —
+  proposed route state, API and SSE payloads, agent tools, Geoapify validation,
+  implementation order, and verification gates. Not implemented yet.
