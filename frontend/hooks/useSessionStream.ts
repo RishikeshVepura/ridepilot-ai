@@ -73,6 +73,9 @@ export interface UseSessionStreamResult {
 export function useSessionStream(
   userId: string,
   chatSessionId: string | null,
+  confirmedVersion: number | null | undefined,
+  onEvent?: (event: ServerEvent) => void,
+  onConnect?: () => void,
 ): UseSessionStreamResult {
   // Cards live in a ref-backed Map; a parallel state list drives rendering.
   const cardsRef = useRef<Map<string, RideCard>>(new Map());
@@ -82,6 +85,10 @@ export function useSessionStream(
   const [route, setRoute] = useState<MapRoute | null>(null);
   const [isBooked, setIsBooked] = useState(false);
   const [connected, setConnected] = useState(false);
+  const [cardsVersion, setCardsVersion] = useState<number>();
+  const [routeVersion, setRouteVersion] = useState<number>();
+  const handlers = useRef({ onEvent, onConnect });
+  handlers.current = { onEvent, onConnect };
 
   /** Publish the current card map to render state (sorted for stable display). */
   const flushCards = () => {
@@ -110,14 +117,25 @@ export function useSessionStream(
 
   useEffect(() => {
     // Nothing to stream until the backend has minted a chat session id.
+    cardsRef.current.clear();
+    setRideCards([]);
+    setRoute(null);
+    setBooking(null);
+    setRideStatuses([]);
+    setIsBooked(false);
     if (!chatSessionId) {
       return;
     }
 
     const url = sessionStreamUrl(userId, chatSessionId);
     const source = new EventSource(url);
+    let latestCardsVersion = -1;
+    let latestRouteVersion = -1;
 
-    source.onopen = () => setConnected(true);
+    source.onopen = () => {
+      setConnected(true);
+      handlers.current.onConnect?.();
+    };
     source.onerror = () => {
       // EventSource auto-reconnects; reflect the transient drop in the UI.
       setConnected(false);
@@ -131,12 +149,16 @@ export function useSessionStream(
         // Ignore malformed frames rather than tearing down the stream.
         return;
       }
+      handlers.current.onEvent?.(event);
       handleEvent(event);
     };
 
     function handleEvent(event: ServerEvent) {
       switch (event.type) {
         case "quote_snapshot":
+          if (event.confirmed_version === undefined || event.confirmed_version < latestCardsVersion) break;
+          latestCardsVersion = event.confirmed_version;
+          setCardsVersion(event.confirmed_version);
           seedFromSnapshot(event.quotes ?? []);
           break;
         case "booking_update":
@@ -158,6 +180,9 @@ export function useSessionStream(
           ]);
           break;
         case "route_map":
+          if (event.confirmed_version === undefined || event.confirmed_version < latestRouteVersion) break;
+          latestRouteVersion = event.confirmed_version;
+          setRouteVersion(event.confirmed_version);
           setRoute({
             pickup: event.pickup,
             dropoff: event.dropoff,
@@ -184,10 +209,10 @@ export function useSessionStream(
   }, [userId, chatSessionId]);
 
   return {
-    rideCards,
+    rideCards: confirmedVersion != null && cardsVersion === confirmedVersion ? rideCards : [],
     rideStatuses,
     booking,
-    route,
+    route: (confirmedVersion != null && routeVersion === confirmedVersion) || isBooked ? route : null,
     isBooked,
     connected,
   };

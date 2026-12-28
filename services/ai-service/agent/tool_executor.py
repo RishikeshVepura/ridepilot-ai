@@ -16,8 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from agent.types import ToolExecution
 from integrations.http_client import ToolError, booking_client
 from infra.stream_publisher import StreamPublisher
-from repositories.chat_repository import ChatRepository
+from models.chat_models import ChatSession
+from models.trip_location_models import TripLocations
+from repositories.trip_location_repository import StateMissing, TripLocationRepository
+from services.location_service import LocationService
 from tools.context import RideTurnContext
+from tools.location import (
+    LOCATION_TOOL_NAMES, compact_search_location_result, run_location_tool,
+)
+from tools.quote import create_quote_session
 from tools.registry import execute_tool, validate_tool_call
 
 logger = logging.getLogger("ai-service.agent.tools")
@@ -27,6 +34,9 @@ logger = logging.getLogger("ai-service.agent.tools")
 # transport failure rather than risking a duplicate booking or confirmation.
 RETRY_SAFE_TOOLS = frozenset({"get_booking_events"})
 MAX_ATTEMPTS = 3
+LOCATION_TRACE_ARGUMENTS = frozenset({
+    "role", "query", "stated_locality", "kind", "answer", "option_number",
+})
 
 
 class ToolExecutor:
@@ -37,10 +47,13 @@ class ToolExecutor:
         ride_turn_context: RideTurnContext,
         db: AsyncSession,
         publisher: StreamPublisher,
+        location_service: LocationService | None = None,
     ) -> None:
         self.ride_turn_context = ride_turn_context
         self.db = db
         self.publisher = publisher
+        self.location_service = location_service
+        self.location_version = ride_turn_context.location_version
         self._attempt_callback: Callable[..., Awaitable[None]] | None = None
 
     def set_attempt_callback(
@@ -122,56 +135,240 @@ class ToolExecutor:
                 }
             )
 
-    async def _remember_link(self, name: str, result: dict[str, Any]) -> None:
-        """Persist only AI-owned chat links revealed by successful backend calls."""
-        data = result.get("data")
-        if not isinstance(data, dict):
-            return
-        new_id = data.get("id")
-        if name == "create_quote_session" and new_id:
-            self.ride_turn_context = replace(
-                self.ride_turn_context, quote_session_id=uuid.UUID(str(new_id))
-            )
-            link = {"quote_session_id": self.ride_turn_context.quote_session_id}
-        elif name == "create_booking" and new_id:
-            self.ride_turn_context = replace(
-                self.ride_turn_context, booking_id=uuid.UUID(str(new_id))
-            )
-            link = {"booking_id": self.ride_turn_context.booking_id}
-        else:
-            return
-        chat = await ChatRepository(self.db).get_chat_session(
-            self.ride_turn_context.chat_session_id
-        )
-        if chat is not None:
-            await ChatRepository(self.db).update_session_links(chat, **link)
+    async def _record_booking(self, booking_id: uuid.UUID) -> bool:
+        """Link a staged booking only while its originating quote is current."""
+        context = self.ride_turn_context
+        chat_id, user_id = context.chat_session_id, context.user_id
+        sessions = self.location_service.session_factory
+        async with sessions() as session, session.begin():
+            row = await TripLocationRepository(session).get_owned(chat_id, user_id, for_update=True)
+            if not self._matches_current_quote(row):
+                return False
+            chat = await session.get(ChatSession, chat_id)
+            chat.booking_id = booking_id
+        self.ride_turn_context = replace(context, booking_id=booking_id)
+        try:
+            async with sessions() as session, session.begin():
+                row = await TripLocationRepository(session).get_owned(chat_id, user_id, for_update=True)
+                chat = await session.get(ChatSession, chat_id)
+                if not self._matches_current_quote(row) or chat.booking_id != booking_id:
+                    self.ride_turn_context = context
+                    return False
+                await self.publisher.push_booking_created(user_id, chat_id, booking_id)
+        except Exception:
+            logger.exception("booking state publication failed")
+        return True
 
-    async def _publish(self, name: str, result: dict[str, Any]) -> None:
-        """Send successful ride-state changes to the session's existing SSE bus."""
-        data = result.get("data") or {}
-        ride_turn_context = self.ride_turn_context
-        if name == "fetch_quotes":
-            await self.publisher.push_quote_snapshot(
-                ride_turn_context.user_id, ride_turn_context.chat_session_id,
-                data.get("quotes") or [],
+    async def _run_quote_tool(self, name: str, arguments: dict[str, Any]) -> ToolExecution:
+        """Bind quote creation and delivery to a saved location confirmation."""
+        context = self.ride_turn_context
+        user_id, chat_id = context.user_id, context.chat_session_id
+        creating = name == "create_quote_session"
+        stale = ToolExecution({
+            "success": False, "tool": name, "failure_kind": "business",
+            "error": "Confirm the current pickup and drop-off before requesting quotes.",
+        })
+        if self.location_service is None:
+            return stale
+        sessions = self.location_service.session_factory
+        try:
+            async with sessions() as session:
+                row = await TripLocationRepository(session).get_owned(chat_id, user_id)
+                version = row.confirmed_version
+                points = row.confirmed_pickup_dropoff
+                if (row.status != "CONFIRMED" or version is None or not points
+                        or row.version != self.location_version):
+                    return stale
+                if not creating and (
+                    context.quote_session_id is None
+                    or context.quote_session_id != row.quote_session_id
+                ):
+                    return stale
+        except StateMissing:
+            return stale
+
+        if creating:
+            pickup, dropoff = points["pickup"], points["dropoff"]
+            result = await create_quote_session(
+                user_id=user_id, chat_session_id=chat_id,
+                pickup_address=pickup["label"], pickup_lat=pickup["lat"], pickup_lng=pickup["lng"],
+                dropoff_address=dropoff["label"], dropoff_lat=dropoff["lat"], dropoff_lng=dropoff["lng"],
+                source_locations_key=f"{chat_id}:{version}",
             )
-        elif name == "create_quote_session":
-            await self.publisher.push_route_map(
-                ride_turn_context.user_id, ride_turn_context.chat_session_id,
-                data,
-            )
-        elif name == "create_booking":
-            await self.publisher.push_booking_created(
-                ride_turn_context.user_id, ride_turn_context.chat_session_id,
-                data.get("id"),
-            )
+        else:
+            result = await execute_tool(name, arguments, context)
+        if not result.get("success"):
+            return ToolExecution(result)
+        data = result["data"]
+        if creating and data.get("status") == "CANCELLED":
+            return stale
+        quote_id = uuid.UUID(str(data["id"])) if creating else context.quote_session_id
+
+        async with sessions() as session, session.begin():
+            repo = TripLocationRepository(session)
+            row = await repo.get_owned(chat_id, user_id, for_update=True)
+            if row.status != "CONFIRMED" or row.confirmed_version != version:
+                return stale
+            if creating:
+                row.quote_session_id = quote_id
+                chat = await session.get(ChatSession, chat_id)
+                chat.quote_session_id = quote_id
+            elif row.quote_session_id != quote_id:
+                return stale
+            elif name == "cancel_quote_session":
+                await repo.retire_quote_confirmation(row)
+                self.location_version = row.version
+        if name == "select_quote":
+            return ToolExecution(result)
+        if name == "cancel_quote_session":
+            self.ride_turn_context = replace(context, quote_session_id=None)
+            snapshot = await self.location_service.get_snapshot(chat_id, user_id)
+            await self.publisher.push_trip_locations(user_id, chat_id, snapshot)
+            return ToolExecution(result)
+        if creating:
+            self.ride_turn_context = replace(context, quote_session_id=quote_id)
+
+        # Recheck under the same lock used by point edits before publishing.
+        # The event also carries its confirmation version for browser filtering.
+        try:
+            async with sessions() as session, session.begin():
+                row = await TripLocationRepository(session).get_owned(chat_id, user_id, for_update=True)
+                if row.confirmed_version != version or row.quote_session_id != quote_id:
+                    self.ride_turn_context = replace(context, quote_session_id=None)
+                    return stale
+                if creating:
+                    await self.publisher.push_route_map(
+                        user_id, chat_id, data, confirmed_version=version,
+                    )
+                else:
+                    await self.publisher.push_quote_snapshot(
+                        user_id, chat_id, data.get("quotes") or [], confirmed_version=version,
+                    )
+        except Exception:
+            logger.exception("quote state publication failed")
+        return ToolExecution(result)
+
+    async def _has_current_quote(self) -> bool:
+        context = self.ride_turn_context
+        if context.quote_session_id is None or self.location_service is None:
+            return False
+        try:
+            async with self.location_service.session_factory() as session:
+                row = await TripLocationRepository(session).get_owned(
+                    context.chat_session_id, context.user_id,
+                )
+                return self._matches_current_quote(row)
+        except StateMissing:
+            return False
+
+    def _matches_current_quote(self, row: TripLocations) -> bool:
+        return (
+            row.status == "CONFIRMED"
+            and row.version == self.location_version
+            and row.quote_session_id == self.ride_turn_context.quote_session_id
+        )
+
+    async def _execute_location_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> ToolExecution:
+        """Keep location validation and state publication inside its observation."""
+        try:
+            validate_tool_call(name, arguments, self.ride_turn_context)
+        except ValueError as exc:
+            return ToolExecution({
+                "success": False, "tool": name, "error": str(exc),
+                "failure_kind": "invalid_request",
+            })
+        if self.location_service is None or self.location_version is None:
+            return ToolExecution({
+                "success": False, "tool": name,
+                "error": "pickup and drop-off state is unavailable",
+                "failure_kind": "business",
+            })
+        result, snapshot = await run_location_tool(
+            name, arguments, self.ride_turn_context,
+            self.location_service, expected_version=self.location_version,
+        )
+        if result.get("success") and snapshot is not None:
+            previous_version = self.location_version
+            self.location_version = snapshot["version"]
+            if self.location_version != previous_version:
+                self.ride_turn_context = replace(
+                    self.ride_turn_context, quote_session_id=None,
+                )
+            try:
+                await self.publisher.push_trip_locations(
+                    self.ride_turn_context.user_id,
+                    self.ride_turn_context.chat_session_id, snapshot,
+                )
+            except Exception:
+                logger.exception("pickup/drop-off event publish failed")
+        return ToolExecution(result)
+
+    async def _observe_location_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> ToolExecution:
+        """Trace recognized location calls, including rejected attempts, once."""
+        trace_arguments = {
+            key: value for key, value in arguments.items()
+            if key in LOCATION_TRACE_ARGUMENTS
+            and isinstance(value, (str, int, float, bool, type(None)))
+        } if isinstance(arguments, dict) else None
+        failure: Exception | None = None
+        with get_client().start_as_current_observation(
+            as_type="tool", name=name,
+            input={
+                "arguments": trace_arguments,
+                "chat_session_id": str(self.ride_turn_context.chat_session_id),
+                "expected_version": self.location_version,
+            },
+        ) as observation:
+            try:
+                execution = await self._execute_location_tool(name, arguments)
+            except Exception as exc:
+                # Do not let automatic exception capture export arbitrary
+                # exception text, which can contain request URLs/credentials.
+                failure = exc
+                observation.update(
+                    level="ERROR",
+                    status_message="Location tool raised an unexpected exception",
+                    metadata={"exception_type": type(exc).__name__},
+                    output={"success": False, "tool": name,
+                            "error": "Location tool raised an unexpected exception"},
+                )
+            else:
+                result = execution.result
+                data = result.get("data") or {}
+                lookup_failed = data.get("point_status") == "LOOKUP_FAILED"
+                rejected = not result.get("success")
+                observation.update(
+                    output=result,
+                    level="WARNING" if rejected or lookup_failed else "DEFAULT",
+                    status_message=(
+                        "Location lookup did not produce usable candidates" if lookup_failed
+                        else "Location tool rejected the operation" if rejected else None
+                    ),
+                    metadata={
+                        "draft_version": data.get("draft_version"),
+                        "point_status": data.get("point_status"),
+                        "failure_kind": result.get("failure_kind"),
+                        "error_code": data.get("error_code"),
+                    },
+                )
+        if failure is not None:
+            raise failure
+        if name == "search_location":
+            return replace(execution, result=compact_search_location_result(execution.result))
+        return execution
 
     async def __call__(
         self, name: str, arguments: dict[str, Any]
     ) -> ToolExecution:
         """Validate, execute, and retry only provably repeatable calls."""
+        if name in LOCATION_TOOL_NAMES:
+            return await self._observe_location_tool(name, arguments)
         try:
-            validate_tool_call(name, arguments, self.ride_turn_context)
+            validated_arguments = validate_tool_call(name, arguments, self.ride_turn_context)
         except ValueError as exc:
             return ToolExecution(
                 {
@@ -182,7 +379,7 @@ class ToolExecutor:
                 }
             )
         if name == "request_human_input":
-            question = arguments["question"].strip()
+            question = validated_arguments["question"].strip()
             with get_client().start_as_current_observation(
                 as_type="tool",
                 name=name,
@@ -190,7 +387,18 @@ class ToolExecutor:
             ) as observation:
                 result = {"success": True, "data": {"question": question}}
                 observation.update(output=result)
-                return ToolExecution(result, awaiting_input=True)
+                return ToolExecution(
+                    result, awaiting_input=True,
+                    input_purpose=validated_arguments.get("purpose"),
+                    input_role=validated_arguments.get("role"),
+                )
+        if name in {"create_quote_session", "fetch_quotes", "select_quote", "cancel_quote_session"}:
+            return await self._run_quote_tool(name, arguments)
+        if name == "create_booking" and not await self._has_current_quote():
+            return ToolExecution({
+                "success": False, "tool": name, "failure_kind": "business",
+                "error": "The quote is no longer active for the current pickup and drop-off.",
+            })
         if name == "confirm_booking":
             with get_client().start_as_current_observation(
                 as_type="tool",
@@ -212,7 +420,13 @@ class ToolExecutor:
             result: dict[str, Any] = {}
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 try:
-                    result = await execute_tool(name, arguments, self.ride_turn_context)
+                    if name == "create_booking":
+                        result = await execute_tool(
+                            name, arguments, self.ride_turn_context,
+                            quote_is_current=self._has_current_quote,
+                        )
+                    else:
+                        result = await execute_tool(name, arguments, self.ride_turn_context)
                 except Exception:
                     logger.exception("tool %s raised unexpectedly", name)
                     result = {
@@ -274,14 +488,13 @@ class ToolExecutor:
                         "detail": "The booking service is temporarily unavailable",
                     },
                 )
-            if result.get("success"):
-                try:
-                    await self._remember_link(name, result)
-                    await self._publish(name, result)
-                except Exception:
-                    # The backend action already succeeded. Reporting a tool
-                    # failure here could prompt a duplicate state change.
-                    logger.exception("post-tool chat update failed for %s", name)
+            if name == "create_booking" and result.get("success"):
+                booking_id = uuid.UUID(str(result["data"]["id"]))
+                if not await self._record_booking(booking_id):
+                    result = {
+                        "success": False, "tool": name, "failure_kind": "business",
+                        "error": "The pickup, drop-off, or active booking changed while this booking was being prepared.",
+                    }
             observation.update(
                 output=result,
                 metadata={

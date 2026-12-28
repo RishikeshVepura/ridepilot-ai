@@ -24,6 +24,7 @@ import httpx
 
 from core.exceptions import (
     MissingCoordinatesError,
+    QuoteLocationsConflict,
     QuoteNotFoundError,
     QuoteNotInSessionError,
     QuoteSessionNotFoundError,
@@ -74,19 +75,18 @@ class QuoteService:
         Returns:
             The newly created QuoteSession.
         """
-        session = QuoteSession(
-            user_id=req.user_id,
-            chat_session_id=req.chat_session_id,
-            pickup_address=req.pickup_address,
-            pickup_lat=req.pickup_lat,
-            pickup_lng=req.pickup_lng,
-            dropoff_address=req.dropoff_address,
-            dropoff_lat=req.dropoff_lat,
-            dropoff_lng=req.dropoff_lng,
-            status=QuoteSessionStatus.CREATED.value,
-        )
-        self.repository.add(session)
-        await self.repository.flush()
+        request_data = req.model_dump()
+        values = {**request_data, "status": QuoteSessionStatus.CREATED.value}
+        if req.source_locations_key is None:
+            session = QuoteSession(**values)
+            self.repository.add(session)
+            await self.repository.flush()
+        else:
+            session, created = await self.repository.insert_keyed_session(values)
+            if not created:
+                if any(getattr(session, key) != value for key, value in request_data.items()):
+                    raise QuoteLocationsConflict("Quote key already belongs to different locations")
+                return session
 
         self.repository.add(
             QuoteEvent(

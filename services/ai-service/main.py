@@ -18,6 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from api.chat_routes import router as chat_router
 from api.approval_routes import router as approval_router
 from api.event_routes import router as internal_events_router
+from api.trip_location_routes import router as trip_location_router
 from core.obs import configure_langfuse, shutdown_langfuse
 from db.database import database
 from core.llm_config import load_llm_settings
@@ -133,6 +134,7 @@ app.add_middleware(
 app.include_router(chat_router)
 app.include_router(approval_router)
 app.include_router(internal_events_router)
+app.include_router(trip_location_router)
 
 
 @app.get("/health")

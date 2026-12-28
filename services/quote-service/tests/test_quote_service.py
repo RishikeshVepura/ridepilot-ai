@@ -15,7 +15,7 @@ SERVICE_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SERVICE_ROOT))
 os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost/test")
 
-from core.exceptions import MissingCoordinatesError, SessionCancelledError
+from core.exceptions import MissingCoordinatesError, QuoteLocationsConflict, SessionCancelledError
 from models.quote_models import Quote, QuoteEvent, QuoteSession, QuoteSessionStatus
 from provider.provider import NormalizedQuote, ProviderError
 from schemas.quote_schemas import CreateSessionRequest, SelectQuoteRequest
@@ -64,6 +64,15 @@ class FakeQuoteRepository:
 
     async def get_session_by_id(self, session_id: uuid.UUID) -> QuoteSession | None:
         return self.sessions.get(session_id)
+
+    async def insert_keyed_session(self, values: dict) -> tuple[QuoteSession, bool]:
+        for session in self.sessions.values():
+            if session.source_locations_key == values["source_locations_key"]:
+                return session, False
+        session = QuoteSession(**values)
+        self.add(session)
+        await self.flush()
+        return session, True
 
     async def get_quote_by_id(self, quote_id: uuid.UUID) -> Quote | None:
         return self.quotes.get(quote_id)
@@ -120,6 +129,18 @@ class QuoteServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.repository.events), 1)
         self.assertEqual(self.repository.events[0].event_type, "SESSION_CREATED")
         self.assertEqual(self.repository.events[0].sequence, 1)
+
+    async def test_keyed_retry_reuses_session_and_rejects_different_points(self) -> None:
+        chat_id = uuid.uuid4()
+        key = f"{chat_id}:7"
+        first = await self._create_session(chat_session_id=chat_id, source_locations_key=key)
+        retry = await self._create_session(chat_session_id=chat_id, source_locations_key=key)
+        self.assertEqual(first.id, retry.id)
+        self.assertEqual(len(self.repository.events), 1)
+        with self.assertRaises(QuoteLocationsConflict):
+            await self._create_session(
+                chat_session_id=chat_id, source_locations_key=key, pickup_lat=37.777,
+            )
 
     async def test_fetch_quotes_stores_successes_and_reports_provider_failure(self) -> None:
         session = await self._create_session()

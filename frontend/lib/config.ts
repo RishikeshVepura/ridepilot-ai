@@ -34,3 +34,9 @@ export const sessionStreamUrl = (
   `${AI_SERVICE_URL}/api/stream/${encodeURIComponent(
     userId,
   )}/${encodeURIComponent(chatSessionId)}`;
+
+export const chatSessionsUrl = () => `${AI_SERVICE_URL}/api/chat/sessions`;
+export const messagesUrl = (session: string, user: string) =>
+  `${chatSessionsUrl()}/${encodeURIComponent(session)}/messages?user_id=${encodeURIComponent(user)}`;
+export const tripLocationsUrl = (session: string) =>
+  `${AI_SERVICE_URL}/api/trip-locations/${encodeURIComponent(session)}`;

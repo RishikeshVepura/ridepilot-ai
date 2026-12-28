@@ -1,6 +1,10 @@
 """Safe, rider-facing labels for live agent activity."""
 
 TOOL_LABELS = {
+    "search_location": "Looking up the location",
+    "provide_location_detail": "Refining the location search",
+    "select_location_candidate": "Selecting the location",
+    "confirm_pickup_dropoff": "Confirming pickup and drop-off",
     "create_quote_session": "Starting your ride search",
     "fetch_quotes": "Checking ride options",
     "select_quote": "Selecting your ride",

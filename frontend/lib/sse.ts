@@ -128,3 +128,16 @@ function tryParseJson<T>(text: string): T | undefined {
     return undefined;
   }
 }
+
+/** Both chat turns and location continuations use the same POST stream. */
+export async function readTurn(
+  response: Response,
+  onEvent: (event: import("./types").ServerEvent) => void,
+): Promise<void> {
+  if (!response.ok || !response.body) throw new Error("Could not connect to your ride assistant.");
+  for await (const event of parseSSEStream<import("./types").ServerEvent>(response.body)) {
+    onEvent(event);
+    if (event.type === "done") return;
+  }
+  throw new Error("The reply was interrupted. Checking your saved request.");
+}

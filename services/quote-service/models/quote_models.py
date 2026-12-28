@@ -11,8 +11,10 @@ from datetime import datetime
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
+    Index,
     Numeric,
     String,
     func,
@@ -54,6 +56,9 @@ class QuoteSession(Base):
     """A ride search session that owns a set of quotes and their events."""
 
     __tablename__ = "quote_sessions"
+    __table_args__ = (
+        Index("uq_quote_sessions_source_locations_key", "source_locations_key", unique=True),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
@@ -63,13 +68,14 @@ class QuoteSession(Base):
         UUID(as_uuid=True), nullable=True
     )
 
+    source_locations_key: Mapped[str | None] = mapped_column(String(80))
     pickup_address: Mapped[str | None] = mapped_column(String, nullable=True)
-    pickup_lat: Mapped[float | None] = mapped_column(Numeric(10, 6), nullable=True)
-    pickup_lng: Mapped[float | None] = mapped_column(Numeric(10, 6), nullable=True)
+    pickup_lat: Mapped[float | None] = mapped_column(Float(53), nullable=True)
+    pickup_lng: Mapped[float | None] = mapped_column(Float(53), nullable=True)
 
     dropoff_address: Mapped[str | None] = mapped_column(String, nullable=True)
-    dropoff_lat: Mapped[float | None] = mapped_column(Numeric(10, 6), nullable=True)
-    dropoff_lng: Mapped[float | None] = mapped_column(Numeric(10, 6), nullable=True)
+    dropoff_lat: Mapped[float | None] = mapped_column(Float(53), nullable=True)
+    dropoff_lng: Mapped[float | None] = mapped_column(Float(53), nullable=True)
 
     status: Mapped[QuoteSessionStatus] = mapped_column(
         String, nullable=False, default=QuoteSessionStatus.CREATED.value

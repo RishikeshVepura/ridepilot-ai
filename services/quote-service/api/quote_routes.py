@@ -24,6 +24,7 @@ from api.dependencies import get_quote_service
 from core.exceptions import (
     MissingCoordinatesError,
     QuoteError,
+    QuoteLocationsConflict,
     QuoteNotFoundError,
     QuoteNotInSessionError,
     QuoteSessionNotFoundError,
@@ -46,6 +47,7 @@ _STATUS_BY_EXCEPTION: list[tuple[type[QuoteError], int]] = [
     (QuoteSessionNotFoundError, 404),
     (QuoteNotFoundError, 404),
     (SessionCancelledError, 409),
+    (QuoteLocationsConflict, 409),
     (MissingCoordinatesError, 400),
     (QuoteNotInSessionError, 400),
 ]

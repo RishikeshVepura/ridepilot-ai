@@ -12,6 +12,8 @@ export type ChatRole = "user" | "assistant";
 
 /** A single message rendered in the chat transcript. */
 export interface ChatMessage {
+  presentationId?: string;
+  restored?: boolean;
   /** Client-side stable id (the server does not return per-token message ids). */
   id: string;
   role: ChatRole;
@@ -73,6 +75,8 @@ export interface SessionCreatedEvent {
 
 export interface TokenEvent {
   type: "token";
+  message_id?: string | null;
+  turn_id?: string;
   content: string;
 }
 
@@ -123,6 +127,7 @@ export interface AgentStep extends AgentStepEvent {
 
 export interface QuoteSnapshotEvent {
   type: "quote_snapshot";
+  confirmed_version?: number;
   /** The full set of normalized quotes used to seed the ride cards. */
   quotes: Quote[];
 }
@@ -159,6 +164,7 @@ export interface RoutePoint {
  */
 export interface RouteMapEvent {
   type: "route_map";
+  confirmed_version?: number;
   pickup: RoutePoint;
   dropoff: RoutePoint;
 }
@@ -174,7 +180,9 @@ export type ServerEvent =
   | RideStatusEvent
   | RouteMapEvent
   | BookingCreatedEvent
-  | AgentStepEvent;
+  | AgentStepEvent
+  | { type: "trip_locations"; trip_locations: TripLocations }
+  | { type: "agent_error"; message: string };
 
 // --- Derived UI state (built from the events above) -------------------------
 
@@ -216,4 +224,52 @@ export interface MapRoute {
   dropoff: RoutePoint;
   /** Epoch ms the route was received (used to re-fit the map on change). */
   updatedAt: number;
+}
+
+export type PointRole = "pickup" | "dropoff";
+
+export interface LocationCandidate extends RoutePoint {
+  candidate_id: string;
+  ordinal: number;
+  generation: number;
+}
+
+export interface DraftPoint {
+  status: string;
+  lat: number | null;
+  lng: number | null;
+  label: string | null;
+  candidates: LocationCandidate[];
+  search_generation: number;
+  last_presented_message_id: string | null;
+  selected_candidate_id: string | null;
+  gps_accuracy_m?: number | null;
+}
+
+export interface TripLocations {
+  chat_session_id: string;
+  version: number;
+  confirmed_version: number | null;
+  status: string;
+  pickup: DraftPoint;
+  dropoff: DraftPoint;
+}
+
+export type LocationAction =
+  | { type: "select_candidate"; role: PointRole; candidate_id: string }
+  | { type: "place_pin" | "move_pin"; role: PointRole; lat: number; lng: number }
+  | { type: "change_point"; role: PointRole }
+  | { type: "submit_gps"; role: "pickup"; lat: number; lng: number; accuracy_m: number; captured_at: string }
+  | { type: "gps_failed"; role: "pickup"; reason: "PERMISSION_DENIED" | "POSITION_UNAVAILABLE" | "TIMEOUT" }
+  | { type: "confirm_pickup_dropoff" };
+
+export interface LocationActionResult {
+  trip_locations: TripLocations;
+  action: {
+    action_id: string;
+    result_version: number;
+    continuation_status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED" | null;
+    continuation_retry_safe: boolean;
+    continuation_message_id: string | null;
+  };
 }

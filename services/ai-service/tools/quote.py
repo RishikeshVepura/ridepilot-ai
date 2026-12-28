@@ -7,11 +7,6 @@ from typing import Any
 
 from integrations.http_client import ToolError, quote_client
 from tools.context import (
-    TEST_DROPOFF_LAT,
-    TEST_DROPOFF_LNG,
-    TEST_PICKUP_LAT,
-    TEST_PICKUP_LNG,
-    _drop_none,
     _err,
     _ok,
     _stringify_ids,
@@ -19,59 +14,29 @@ from tools.context import (
 
 
 async def create_quote_session(
+    *,
     user_id: str,
-    chat_session_id: uuid.UUID | str | None = None,
-    pickup_address: str | None = None,
-    pickup_lat: float | None = None,
-    pickup_lng: float | None = None,
-    dropoff_address: str | None = None,
-    dropoff_lat: float | None = None,
-    dropoff_lng: float | None = None,
+    chat_session_id: uuid.UUID,
+    pickup_address: str,
+    pickup_lat: float,
+    pickup_lng: float,
+    dropoff_address: str,
+    dropoff_lat: float,
+    dropoff_lng: float,
+    source_locations_key: str,
 ) -> dict[str, Any]:
-    """Create a quote session in the Quote Service (Requirement 1.4).
-
-    Pickup/dropoff are optional at creation; coordinates are required upstream
-    before quotes can be fetched, so a session may be created with addresses only
-    and refined later.
-
-    Args:
-        user_id: The owning user.
-        chat_session_id: The chat session this search belongs to.
-        pickup_address: Optional free-form pickup label.
-        pickup_lat: Optional pickup latitude.
-        pickup_lng: Optional pickup longitude.
-        dropoff_address: Optional free-form dropoff label.
-        dropoff_lat: Optional dropoff latitude.
-        dropoff_lng: Optional dropoff longitude.
-
-    Returns:
-        A tool-result envelope wrapping the created QuoteSessionOut on success.
-    """
-    # Backfill any missing coordinates with the fixed test coordinates. A real
-    # GPS pickup (when the frontend sends it) still takes precedence; this only
-    # fills what is unknown so the model never needs to supply — or fabricate —
-    # lat/lng. Remove once real geocoding is in place.
-    if pickup_lat is None or pickup_lng is None:
-        pickup_lat = TEST_PICKUP_LAT
-        pickup_lng = TEST_PICKUP_LNG
-    if dropoff_lat is None or dropoff_lng is None:
-        dropoff_lat = TEST_DROPOFF_LAT
-        dropoff_lng = TEST_DROPOFF_LNG
-
-    body = _stringify_ids(
-        _drop_none(
-            {
-                "user_id": user_id,
-                "chat_session_id": chat_session_id,
-                "pickup_address": pickup_address,
-                "pickup_lat": pickup_lat,
-                "pickup_lng": pickup_lng,
-                "dropoff_address": dropoff_address,
-                "dropoff_lat": dropoff_lat,
-                "dropoff_lng": dropoff_lng,
-            }
-        )
-    )
+    """Send a complete, confirmed pair supplied by the agent executor."""
+    body = {
+        "user_id": user_id,
+        "chat_session_id": str(chat_session_id),
+        "pickup_address": pickup_address,
+        "pickup_lat": pickup_lat,
+        "pickup_lng": pickup_lng,
+        "dropoff_address": dropoff_address,
+        "dropoff_lat": dropoff_lat,
+        "dropoff_lng": dropoff_lng,
+        "source_locations_key": source_locations_key,
+    }
     try:
         data = await quote_client.request(
             "create_quote_session",

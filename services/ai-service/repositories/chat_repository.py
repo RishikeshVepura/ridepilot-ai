@@ -22,7 +22,7 @@ from __future__ import annotations
 import os
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.chat_models import (
@@ -216,3 +216,33 @@ class ChatRepository:
             booking_id=chat_session.booking_id,
             messages=[ChatMessageOut.model_validate(m) for m in recent],
         )
+
+    async def list_messages(
+        self, chat_session_id: uuid.UUID, user_id: str, *, limit: int = 100,
+        before_id: uuid.UUID | None = None,
+    ) -> tuple[list[ChatMessageOut], uuid.UUID | None]:
+        """Read a bounded transcript page, newest page first in chronological order."""
+        await self.get_or_create_session(user_id, chat_session_id)
+        if not 1 <= limit <= 100:
+            raise ValueError("message limit must be between 1 and 100")
+        statement = select(ChatMessage).where(
+            ChatMessage.chat_session_id == chat_session_id
+        )
+        if before_id is not None:
+            cursor = await self.session.get(ChatMessage, before_id)
+            if cursor is None or cursor.chat_session_id != chat_session_id:
+                raise LookupError("transcript cursor not found")
+            statement = statement.where(or_(
+                ChatMessage.created_at < cursor.created_at,
+                and_(ChatMessage.created_at == cursor.created_at,
+                     ChatMessage.id < cursor.id),
+            ))
+        result = await self.session.execute(
+            statement.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(limit + 1)
+        )
+        rows = list(result.scalars().all())
+        has_more = len(rows) > limit
+        page = rows[:limit]
+        next_before = page[-1].id if has_more else None
+        return [ChatMessageOut.model_validate(row) for row in reversed(page)], next_before

@@ -12,6 +12,10 @@ class QuoteError(Exception):
     """Base class for all Quote Service domain errors."""
 
 
+class QuoteLocationsConflict(QuoteError):
+    """An existing quote key was submitted with different session or point data."""
+
+
 class QuoteSessionNotFoundError(QuoteError):
     """Raised when a session id does not resolve to a stored quote session."""
 

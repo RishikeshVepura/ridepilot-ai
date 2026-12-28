@@ -11,11 +11,12 @@ import { AgentActivity } from "./AgentActivity";
  * arrive or stream in, and shows an empty-state prompt before the first message.
  */
 export function MessageList({
-  messages, approvalCard, approvalTurnId,
+  messages, approvalCard, approvalTurnId, choices = [],
 }: {
   messages: ChatMessage[];
   approvalCard?: ReactNode;
   approvalTurnId?: string;
+  choices?: Array<{ messageId: string | null; content: ReactNode }>;
 }) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -45,8 +46,10 @@ export function MessageList({
           {message.activity && <AgentActivity steps={message.activity} />}
           {approvalCard && approvalTurnId === message.turnId && approvalTurnId ? approvalCard : null}
           {(message.content.trim() || (message.streaming && !message.activity?.length)) && <MessageBubble message={message} />}
+          {choices.filter(choice => choice.messageId === message.id).map(choice => choice.content)}
         </div>
       ))}
+      {choices.filter(choice => !messages.some(message => message.id === choice.messageId)).map(choice => choice.content)}
       {approvalCard && (!approvalTurnId || !messages.some((message) => message.turnId === approvalTurnId)) ? approvalCard : null}
       <div ref={bottomRef} />
     </div>

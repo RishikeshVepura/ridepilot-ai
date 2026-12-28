@@ -27,8 +27,22 @@ class StreamPublisher:
         """
         self._bus = bus
 
+    async def push_trip_locations(
+        self, user_id: str, chat_session_id: uuid.UUID,
+        snapshot: dict,
+    ) -> None:
+        key = make_session_key(user_id, chat_session_id)
+        await self._bus.publish(key, {"type": "trip_locations", "trip_locations": snapshot})
+
+    async def push_agent_event(
+        self, user_id: str, chat_session_id: uuid.UUID, event: dict,
+    ) -> None:
+        """Publish a detached action turn's progress and reply to the session."""
+        await self._bus.publish(make_session_key(user_id, chat_session_id), event)
+
     async def push_quote_snapshot(
-        self, user_id: str, chat_session_id: uuid.UUID | None, quotes: list
+        self, user_id: str, chat_session_id: uuid.UUID | None, quotes: list,
+        *, confirmed_version: int | None = None,
     ) -> None:
         """Push freshly fetched quotes to a session stream as ``quote_snapshot``.
 
@@ -38,10 +52,14 @@ class StreamPublisher:
         if chat_session_id is None or not quotes:
             return
         key = make_session_key(user_id, chat_session_id)
-        await self._bus.publish(key, {"type": "quote_snapshot", "quotes": quotes})
+        await self._bus.publish(key, {
+            "type": "quote_snapshot", "quotes": quotes,
+            **({"confirmed_version": confirmed_version} if confirmed_version is not None else {}),
+        })
 
     async def push_route_map(
-        self, user_id: str, chat_session_id: uuid.UUID | None, session: dict | None
+        self, user_id: str, chat_session_id: uuid.UUID | None, session: dict | None,
+        *, confirmed_version: int | None = None,
     ) -> None:
         """Push pickup/dropoff coordinates to a session stream as ``route_map``.
 
@@ -70,6 +88,7 @@ class StreamPublisher:
             key,
             {
                 "type": "route_map",
+                **({"confirmed_version": confirmed_version} if confirmed_version is not None else {}),
                 "pickup": {
                     "lat": float(pickup_lat),
                     "lng": float(pickup_lng),

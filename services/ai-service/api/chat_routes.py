@@ -12,13 +12,16 @@ import uuid
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.dependencies import get_chat_service, get_session
 from infra.event_bus import SessionKey, event_bus, make_session_key
 from repositories.chat_repository import ChatSessionOwnershipError
+from repositories.chat_repository import ChatRepository
+from repositories.trip_location_repository import SessionMissing, SessionNotOwned
 from schemas.chat_schemas import ChatMessageRequest
+from schemas.trip_location_schemas import CreateChatSessionRequest
 from services.chat_service import ChatService
 
 router = APIRouter(tags=["chat"])
@@ -47,6 +50,34 @@ def format_sse(event: dict) -> str:
 def _keepalive_comment() -> str:
     """Return an SSE comment frame used to keep an idle connection open."""
     return ": keepalive\n\n"
+
+
+@router.post("/api/chat/sessions")
+async def create_chat_session(
+    req: CreateChatSessionRequest,
+    chat_service: ChatService = Depends(get_chat_service),
+) -> dict:
+    chat_session_id = await chat_service.action_service.create_session(req.user_id)
+    return {"chat_session_id": str(chat_session_id), "status": "ACTIVE"}
+
+
+@router.get("/api/chat/sessions/{chat_session_id}/messages")
+async def get_chat_messages(
+    chat_session_id: uuid.UUID, user_id: str, before: uuid.UUID | None = None,
+    db: AsyncSession = Depends(get_session),
+) -> JSONResponse:
+    try:
+        messages, next_before = await ChatRepository(db).list_messages(
+            chat_session_id, user_id, before_id=before,
+        )
+    except ChatSessionOwnershipError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return JSONResponse({
+        "messages": [message.model_dump(mode="json") for message in messages],
+        "next_before": str(next_before) if next_before else None,
+    }, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/chat/message")
@@ -92,7 +123,8 @@ async def post_chat_message(
 
 @router.get("/api/stream/{user_id}/{chat_session_id}")
 async def stream_session_events(
-    user_id: str, chat_session_id: uuid.UUID, request: Request
+    user_id: str, chat_session_id: uuid.UUID, request: Request,
+    chat_service: ChatService = Depends(get_chat_service),
 ) -> StreamingResponse:
     """Open the SSE stream of server-pushed events for one chat session.
 
@@ -102,12 +134,22 @@ async def stream_session_events(
     its own independent stream (Requirement 7.2). The subscription is always
     removed on disconnect so the event bus does not leak queues.
     """
+    try:
+        await chat_service.location_service.get_snapshot(chat_session_id, user_id)
+    except SessionNotOwned as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except SessionMissing as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     key: SessionKey = make_session_key(user_id, chat_session_id)
 
     async def event_stream() -> AsyncIterator[str]:
         """Relay published events to the client until it disconnects."""
         queue = await event_bus.subscribe(key)
         try:
+            snapshot = await chat_service.location_service.get_snapshot(
+                chat_session_id, user_id,
+            )
+            yield format_sse({"type": "trip_locations", "trip_locations": snapshot})
             while True:
                 # Stop promptly if the client has gone away.
                 if await request.is_disconnected():

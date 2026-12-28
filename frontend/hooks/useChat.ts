@@ -21,14 +21,15 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { USER_ID, chatMessageUrl } from "@/lib/config";
-import { parseSSEStream } from "@/lib/sse";
+import { USER_ID, chatMessageUrl, chatSessionsUrl, messagesUrl } from "@/lib/config";
+import { readTurn } from "@/lib/sse";
 import type {
   AgentStepEvent,
   ChatMessage,
   ChatMessageRequest,
   Location,
   ServerEvent,
+  TokenEvent,
 } from "@/lib/types";
 
 let messageCounter = 0;
@@ -77,7 +78,10 @@ export interface UseChatResult {
    * deduped by id. Can surface ride milestones inline in the chat.
    */
   appendAssistantMessage: (id: string, content: string) => void;
-  applyActivity: (event: AgentStepEvent) => void;
+  applyActivity: (event: AgentStepEvent, assistantId?: string) => void;
+  ensureSession: () => Promise<string>;
+  restoreMessages: (session?: string | null, expectedMessage?: string | null) => Promise<boolean>;
+  receiveActionReply: (event: TokenEvent) => void;
 }
 
 export function useChat(options: UseChatOptions = {}): UseChatResult {
@@ -92,9 +96,97 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
   // without waiting for a re-render.
   const chatSessionIdRef = useRef<string | null>(null);
 
+  const sessionKey = `ridepilot_chat_session_id:${USER_ID}`;
+  const creating = useRef<Promise<string> | null>(null);
+  const sending = useRef(false);
+  const restoreRequest = useRef(0);
+
+  const rememberSession = useCallback((id: string | null) => {
+    chatSessionIdRef.current = id;
+    setChatSessionId(id);
+    if (id) window.localStorage.setItem(sessionKey, id);
+    else window.localStorage.removeItem(sessionKey);
+  }, [sessionKey]);
+
+  const ensureSession = useCallback(async () => {
+    if (chatSessionIdRef.current) return chatSessionIdRef.current;
+    if (!creating.current) {
+      creating.current = (async () => {
+        const res = await fetch(chatSessionsUrl(), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_id: USER_ID }),
+        });
+        if (!res.ok) throw new Error("Could not start your chat.");
+        const data = await res.json();
+        rememberSession(data.chat_session_id);
+        return data.chat_session_id as string;
+      })().finally(() => { creating.current = null; });
+    }
+    return creating.current;
+  }, [rememberSession]);
+
+  const restoreMessages = useCallback(async (session = chatSessionIdRef.current, expectedMessage?: string | null) => {
+    if (!session || sending.current) return false;
+    const request = ++restoreRequest.current;
+    const url = messagesUrl(session, USER_ID);
+    const saved: ChatMessage[] = [];
+    let before: string | null = null;
+    try {
+      do {
+        const response = await fetch(before ? `${url}&before=${encodeURIComponent(before)}` : url, { cache: "no-store" });
+        if (chatSessionIdRef.current !== session || request !== restoreRequest.current || sending.current) return false;
+        if (response.status === 404 || response.status === 403) {
+          rememberSession(null);
+          setMessages([WELCOME_MESSAGE]);
+          return false;
+        }
+        if (!response.ok) return false;
+        const page: { messages: ChatMessage[]; next_before: string | null } = await response.json();
+        saved.unshift(...page.messages);
+        before = page.next_before;
+      } while (before);
+      if (chatSessionIdRef.current !== session || request !== restoreRequest.current || sending.current) return false;
+      if (expectedMessage && !saved.some(message => message.id === expectedMessage)) return false;
+      setMessages(previous => {
+        const prior = [...previous];
+        const restored = [...saved].reverse().map(message => {
+          let index = prior.findIndex(item => item.id === message.id);
+          if (index < 0) index = prior.findLastIndex(item =>
+            item.role === message.role && item.content === message.content &&
+            /^(user|assistant|approval)_/.test(item.id));
+          const local = index >= 0 ? prior.splice(index, 1)[0] : undefined;
+          return { ...local, ...message, presentationId: local?.presentationId ?? local?.id,
+            restored: local?.restored ?? !local, streaming: false };
+        }).reverse();
+        return [WELCOME_MESSAGE, ...restored, ...prior.filter(item =>
+          item.turnId && !item.content && item.activity?.length)];
+      });
+      return true;
+    } catch {
+      // Leave the current transcript in place until the next reconnect.
+      return false;
+    }
+  }, [rememberSession]);
+
   useEffect(() => {
-    // Clear IDs left by older builds. A page load always starts a new chat.
-    window.localStorage.removeItem("ridepilot_chat_session_id");
+    const id = window.localStorage.getItem(sessionKey);
+    if (id) {
+      rememberSession(id);
+      void restoreMessages(id);
+    }
+  }, [rememberSession, restoreMessages, sessionKey]);
+
+  const receiveActionReply = useCallback((event: TokenEvent) => {
+    const id = event.message_id ?? (event.turn_id ? `reply_${event.turn_id}` : null);
+    if (!id) return;
+    setMessages(previous => {
+      if (previous.some(message => message.id === id)) return previous;
+      const index = previous.findIndex(message => event.turn_id && message.turnId === event.turn_id);
+      const reply: ChatMessage = { id, content: event.content, role: "assistant",
+        turnId: event.turn_id, streaming: false };
+      if (index < 0) return [...previous, reply];
+      return previous.map((message, i) => i === index ? { ...message, ...reply } : message);
+    });
   }, []);
 
   /** Append text to a specific assistant message as tokens arrive. */
@@ -138,7 +230,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
     [],
   );
 
-  const applyActivity = useCallback((event: AgentStepEvent) => {
+  const applyActivity = useCallback((event: AgentStepEvent, assistantId?: string) => {
     setMessages((previous) => {
       const update = (message: ChatMessage): ChatMessage => {
         const activity = [...(message.activity ?? [])];
@@ -155,7 +247,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
       };
       const exact = previous.findIndex((m) => m.turnId === event.turn_id);
       if (exact >= 0) return previous.map((m, i) => i === exact ? update(m) : m);
-      const pending = previous.findLastIndex((m) => m.role === "assistant" && m.streaming && !m.turnId);
+      const pending = assistantId ? previous.findIndex(m => m.id === assistantId) : -1;
       if (pending >= 0) return previous.map((m, i) => i === pending ? update(m) : m);
       return [...previous, update({ id: nextMessageId("activity"), role: "assistant", content: "", streaming: false })];
     });
@@ -164,11 +256,13 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
   const sendMessage = useCallback(
     async (text: string, location?: Location | null) => {
       const trimmed = text.trim();
-      if (trimmed.length === 0 || isStreaming) {
+      if (trimmed.length === 0 || sending.current) {
         return;
       }
 
       setError(null);
+      sending.current = true;
+      ++restoreRequest.current;
       setIsStreaming(true);
 
       const userMessage: ChatMessage = {
@@ -192,8 +286,9 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         location: location ?? null,
       };
 
-      let sawDone = false;
+      let finished = false;
       try {
+        body.chat_session_id = await ensureSession();
         const response = await fetch(chatMessageUrl(), {
           method: "POST",
           headers: {
@@ -209,17 +304,16 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
           );
         }
 
-        for await (const event of parseSSEStream<ServerEvent>(response.body)) {
+        await readTurn(response, event => {
           onEvent?.(event);
 
           switch (event.type) {
             case "agent_step": {
-              applyActivity(event);
+              applyActivity(event, assistantId);
               break;
             }
             case "session_created": {
-              chatSessionIdRef.current = event.chat_session_id;
-              setChatSessionId(event.chat_session_id);
+              rememberSession(event.chat_session_id);
               break;
             }
             case "token": {
@@ -228,7 +322,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
             }
             case "done": {
               // Stream for this turn is complete.
-              sawDone = true;
+              finished = true;
               break;
             }
             default:
@@ -236,8 +330,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
               // the caller's onEvent callback.
               break;
           }
-        }
-        if (!sawDone) throw new Error("RidePilot's response was interrupted.");
+        });
       } catch (err) {
         const messageText =
           err instanceof Error ? err.message : "Failed to reach the AI Service.";
@@ -265,10 +358,12 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         );
       } finally {
         finalizeAssistant(assistantId);
+        sending.current = false;
         setIsStreaming(false);
+        if (finished) void restoreMessages();
       }
     },
-    [appendToAssistant, applyActivity, finalizeAssistant, isStreaming, onEvent],
+    [appendToAssistant, applyActivity, ensureSession, finalizeAssistant, onEvent, rememberSession, restoreMessages],
   );
 
   return {
@@ -280,5 +375,6 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
     sendMessage,
     appendAssistantMessage,
     applyActivity,
+    ensureSession, restoreMessages, receiveActionReply,
   };
 }

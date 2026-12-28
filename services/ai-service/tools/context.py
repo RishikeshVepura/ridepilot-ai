@@ -29,6 +29,9 @@ class RideTurnContext:
     booking_id: uuid.UUID | None = None
     pickup_lat: float | None = None
     pickup_lng: float | None = None
+    location_version: int | None = None
+    user_message_id: uuid.UUID | None = None
+    user_message: str | None = None
 
 
 def _ok(data: dict[str, Any]) -> dict[str, Any]:

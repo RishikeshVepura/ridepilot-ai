@@ -67,19 +67,26 @@ class Database:
         )
 
     async def init_db(self) -> None:
-        """Create all AI Service tables if they do not already exist.
+        """Keep legacy tables available before location migrations are applied.
 
-        Imports the models module for its side effect of registering every table
-        on ``Base.metadata`` before issuing the create call. Safe to run on every
-        startup — existing tables are left untouched.
+        New trip-location tables are created only by the explicit Alembic
+        migration, not by this compatibility bootstrap.
         """
-        # Imported for its side effect of registering models on Base.metadata.
-        import models.chat_models  # noqa: F401
-        import models.approval_models  # noqa: F401
-        import models.approval_models  # noqa: F401
+        from models.approval_models import ApprovalRequest
+        from models.chat_models import ChatMessage, ChatSession
+        import models.trip_location_models  # noqa: F401
 
         async with self.engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn,
+                    tables=[
+                        ChatSession.__table__,
+                        ChatMessage.__table__,
+                        ApprovalRequest.__table__,
+                    ],
+                )
+            )
 
 
 # Shared singleton used by the app (via api.dependencies) and streaming handlers.

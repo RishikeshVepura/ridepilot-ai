@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from integrations.http_client import ToolError, booking_client, quote_client
@@ -35,6 +36,8 @@ async def create_booking(
     dropoff_lng: float | None = None,
     currency: str | None = None,
     pickup_eta_minutes: int | None = None,
+    *,
+    quote_is_current: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Create a booking session in the Booking Service (Requirement 5.1).
 
@@ -82,6 +85,10 @@ async def create_booking(
             return _err(exc.tool, exc.message, exc.status_code, exc.failure_kind)
 
         session = state.get("session") or {}
+        if session.get("status") == "CANCELLED" or (
+            quote_is_current is not None and not await quote_is_current()
+        ):
+            return _err("create_booking", "quote is no longer active", failure_kind="business")
         if session.get("user_id") != user_id:
             return _err(
                 "create_booking", "quote session does not belong to this user",

@@ -27,8 +27,9 @@
 import { useEffect, useRef, useState } from "react";
 
 import { approvalUrl } from "@/lib/config";
-import type { ApprovalRequestEvent } from "@/lib/types";
+import type { ApprovalRequestEvent, LocationCandidate, ServerEvent } from "@/lib/types";
 import { useChat } from "@/hooks/useChat";
+import { useTripLocations } from "@/hooks/useTripLocations";
 import { useSessionStream } from "@/hooks/useSessionStream";
 import { useSpeechSynthesis } from "@/hooks/useSpeechSynthesis";
 import { ChatInput } from "./ChatInput";
@@ -37,8 +38,24 @@ import { MessageList } from "./MessageList";
 import { RideCards } from "./RideCards";
 import { RideStatusPanel } from "./RideStatusPanel";
 import { RouteMap } from "./RouteMap";
+import { LocationCandidateCards } from "./LocationCandidateCards";
+import { TripLocationPanel } from "./TripLocationPanel";
 
 export function ChatWindow() {
+  const [locationOpen, setLocationOpen] = useState(false);
+  const openMapButton = useRef<HTMLButtonElement>(null);
+  const closeMapButton = useRef<HTMLButtonElement>(null);
+  function closeLocations() {
+    setLocationOpen(false);
+    openMapButton.current?.focus();
+  }
+  useEffect(() => {
+    if (locationOpen && window.matchMedia("(max-width: 880px)").matches) {
+      closeMapButton.current?.focus();
+    }
+  }, [locationOpen]);
+  const [focused, setFocused] = useState<LocationCandidate | null>(null);
+  const postEvent = useRef<(event: ServerEvent) => void>();
   const [approval, setApproval] = useState<ApprovalRequestEvent | null>(null);
   const [approvalBusy, setApprovalBusy] = useState(false);
   const [approvalError, setApprovalError] = useState<string | null>(null);
@@ -50,14 +67,37 @@ export function ChatWindow() {
     sendMessage,
     appendAssistantMessage,
     applyActivity,
+    receiveActionReply, ensureSession, restoreMessages,
     error,
   } = useChat({
-    onEvent: (event) => {
-      if (event.type === "approval_request") {
-        setApproval(event);
-      }
-    },
+    onEvent: event => postEvent.current?.(event),
   });
+  const handleActionEvent = (event: ServerEvent) => {
+    if (event.type === "approval_request") setApproval(event);
+    if (event.type === "agent_step") applyActivity(event);
+    if (event.type === "token") receiveActionReply(event);
+    if (event.type === "trip_locations") locations.applySnapshot(event.trip_locations);
+  };
+  const locations = useTripLocations(chatSessionId, userId, ensureSession, handleActionEvent, restoreMessages);
+  postEvent.current = event => {
+    if (event.type === "approval_request") setApproval(event);
+    if (event.type === "trip_locations") locations.applySnapshot(event.trip_locations);
+    if (event.type === "done") void locations.refresh().catch(() => undefined);
+  };
+  const candidateGroups = (["pickup", "dropoff"] as const).flatMap(role => {
+    const point = locations.draft?.[role];
+    return point?.status === "AWAITING_SELECTION" && point.candidates.length ? [{ role, point }] : [];
+  });
+  const choiceCards = candidateGroups.map(({ role, point }) => ({
+    messageId: point.last_presented_message_id,
+    content: <LocationCandidateCards key={role} role={role} candidates={point.candidates}
+      focused={focused?.candidate_id ?? null} busy={locations.busy || isStreaming}
+      onFocus={candidate => { setFocused(candidate); setLocationOpen(true); }}
+      onChoose={candidate => void locations.submit({ type: "select_candidate", role, candidate_id: candidate.candidate_id })} />,
+  }));
+  const currentFocus = candidateGroups.some(({ point }) => point.candidates.some(candidate =>
+    candidate.candidate_id === focused?.candidate_id)) ? focused : null;
+
 
   useEffect(() => {
     // Discard approval data saved by older builds when starting a new chat.
@@ -119,7 +159,12 @@ export function ChatWindow() {
     booking,
     route,
     isBooked,
-  } = useSessionStream(userId, chatSessionId);
+  } = useSessionStream(userId, chatSessionId, locations.draft?.confirmed_version,
+    handleActionEvent, () => {
+      void restoreMessages();
+      void locations.refresh().catch(() => undefined);
+      void locations.recover().catch(() => undefined);
+    });
 
   const {
     isSupported: voiceSupported,
@@ -136,13 +181,15 @@ export function ChatWindow() {
   // Speak each assistant reply once it has finished streaming.
   useEffect(() => {
     for (const m of messages) {
+      const presentationId = m.presentationId ?? m.id;
       if (
         m.role === "assistant" &&
         m.streaming === false &&
         m.content.trim().length > 0 &&
-        !spokenRef.current.has(m.id)
+        !m.restored &&
+        !spokenRef.current.has(presentationId)
       ) {
-        spokenRef.current.add(m.id);
+        spokenRef.current.add(presentationId);
         speak(m.content);
       }
     }
@@ -158,11 +205,7 @@ export function ChatWindow() {
     }
   }, [rideStatuses, speak]);
 
-  const hasUpdates =
-    rideCards.length > 0 ||
-    booking !== null ||
-    rideStatuses.length > 0 ||
-    route !== null;
+  const hasUpdates = rideCards.length > 0 || booking !== null || rideStatuses.length > 0 || route !== null;
 
   return (
     <div className="app">
@@ -210,7 +253,11 @@ export function ChatWindow() {
           ) : null}
         </header>
 
-        <MessageList messages={messages} approvalTurnId={approval?.turn_id} approvalCard={approval ? (
+        <button type="button" className="mobile-location-toggle" ref={openMapButton}
+          aria-expanded={locationOpen} aria-controls="location-review" onClick={() => setLocationOpen(open => !open)}>
+          {locationOpen ? "Hide locations" : "Review locations"}
+        </button>
+        <MessageList messages={messages} choices={choiceCards} approvalTurnId={approval?.turn_id} approvalCard={approval ? (
           <BookingApprovalCard
             approval={approval}
             busy={approvalBusy}
@@ -228,19 +275,27 @@ export function ChatWindow() {
 
         <ChatInput
           onSend={(text) => void sendMessage(text)}
-          disabled={isStreaming}
+          disabled={isStreaming || locations.busy}
         />
       </section>
 
       <aside
-        className={`side-pane${hasUpdates ? " side-pane--visible" : ""}`}
-        aria-hidden={!hasUpdates}
+        className="side-pane side-pane--visible location-side-pane"
       >
         <div className="side-pane__title">
-          {isBooked ? "Your ride" : "Ride options"}
+          Pickup &amp; drop-off
         </div>
 
         <div className="side-pane__content">
+          <div id="location-review" className={locationOpen ? "location-review location-review--open" : "location-review"}
+            onKeyDown={event => { if (event.key === "Escape" && locationOpen) closeLocations(); }}>
+            <button type="button" className="mobile-location-toggle" ref={closeMapButton} onClick={closeLocations}>Close map</button>
+            <TripLocationPanel draft={locations.draft} focused={currentFocus} busy={locations.busy}
+              chatBusy={isStreaming} notice={locations.notice} onAction={locations.submit} onFocus={setFocused}
+              onRetry={locations.failed?.result_version === locations.draft?.version && locations.failed
+                ? () => void locations.resume() : undefined} />
+          </div>
+          {hasUpdates && <h2 className="ride-options-heading">{isBooked ? "Your ride" : "Ride options"}</h2>}
           <RouteMap route={route} />
           {/* Ride cards are only useful while comparing options.
               Once a booking is created they fade out — only the map stays. */}

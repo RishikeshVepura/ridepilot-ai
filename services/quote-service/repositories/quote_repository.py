@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models.quote_models import (
@@ -36,6 +37,21 @@ class QuoteRepository:
     ) -> QuoteSession | None:
         """Return the quote session with this id, or None when absent."""
         return await self.session.get(QuoteSession, session_id)
+
+    async def insert_keyed_session(self, values: dict) -> tuple[QuoteSession, bool]:
+        """Return the session and whether this transaction inserted it."""
+        statement = (
+            insert(QuoteSession).values(**values)
+            .on_conflict_do_nothing(index_elements=[QuoteSession.source_locations_key])
+            .returning(QuoteSession)
+        )
+        created = (await self.session.scalars(statement)).one_or_none()
+        if created is not None:
+            return created, True
+        existing = await self.session.scalars(select(QuoteSession).where(
+            QuoteSession.source_locations_key == values["source_locations_key"]
+        ))
+        return existing.one(), False
 
     async def get_quote_by_id(self, quote_id: uuid.UUID) -> Quote | None:
         """Return the quote with this id, or None when absent."""

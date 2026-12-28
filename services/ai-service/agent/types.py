@@ -17,6 +17,7 @@ class TurnOutcome(str, Enum):
     TOOL_FAILED = "tool_failed"
     MODEL_FAILED = "model_failed"
     BUDGET_EXHAUSTED = "budget_exhausted"
+    STEER_DEFERRED = "steer_deferred"
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class ToolExecution:
     result: dict[str, Any]
     awaiting_input: bool = False
     approval_event: dict[str, Any] | None = None
+    input_purpose: str | None = None
+    input_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -42,3 +45,5 @@ class TurnResult:
     reply: str
     outcome: TurnOutcome
     approval_event: dict[str, Any] | None = None
+    input_purpose: str | None = None
+    input_role: str | None = None

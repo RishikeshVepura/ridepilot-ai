@@ -271,6 +271,30 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.reply, "Where to?")
         self.assertEqual(len(requests), 1)
 
+    async def test_location_question_purpose_reaches_chat_service(self):
+        async def create_stream(settings, messages, schemas, **kwargs):
+            async def stream():
+                yield chunk(calls=[call(
+                    0, "request_human_input",
+                    '{"question":"Which drop-off?","purpose":"candidate_selection","role":"dropoff"}',
+                )])
+            return stream()
+
+        async def execute(name, args):
+            return ToolExecution(
+                {"success": True, "data": {"question": args["question"]}},
+                awaiting_input=True,
+                input_purpose=args["purpose"], input_role=args["role"],
+            )
+
+        result = await AgentLoop(
+            self.settings, tool_schemas=[{"type": "function"}],
+            execute_tool=execute, create_stream=create_stream,
+        ).run(TurnInput([{"role": "user", "content": "Olive Garden"}]))
+        self.assertEqual(result.outcome, TurnOutcome.AWAITING_INPUT)
+        self.assertEqual(result.input_purpose, "candidate_selection")
+        self.assertEqual(result.input_role, "dropoff")
+
     async def test_interrupted_model_stream_drops_partial_text(self):
         async def create_stream(settings, messages, schemas, **kwargs):
             async def stream():
@@ -331,6 +355,127 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             create_stream=create_stream,
         ).run(TurnInput([{"role": "user", "content": "go"}]))
         self.assertEqual(result.outcome, TurnOutcome.BUDGET_EXHAUSTED)
+
+    async def test_steer_during_model_request_discards_old_final_reply(self):
+        pending = []
+        requests = []
+
+        async def create_stream(settings, messages, schemas, **kwargs):
+            requests.append([dict(item) for item in messages])
+
+            async def stream():
+                if len(requests) == 1:
+                    pending.append({"role": "system", "content": "Backend state changed"})
+                    yield chunk("Old answer")
+                else:
+                    yield chunk("Updated answer")
+
+            return stream()
+
+        async def take_steer():
+            return pending.pop(0) if pending else None
+
+        result = await AgentLoop(
+            self.settings, create_stream=create_stream, take_steer=take_steer,
+        ).run(TurnInput([{"role": "user", "content": "go"}]))
+
+        self.assertEqual(result.reply, "Updated answer")
+        self.assertEqual(requests[1][-1]["content"], "Backend state changed")
+
+    async def test_steer_during_tool_keeps_result_and_skips_old_next_call(self):
+        pending = []
+        requests = []
+        executed = []
+
+        async def create_stream(settings, messages, schemas, **kwargs):
+            requests.append([dict(item) for item in messages])
+
+            async def stream():
+                if len(requests) == 1:
+                    yield chunk(calls=[call(0, "first"), call(1, "second")])
+                else:
+                    yield chunk("Reconsidered.")
+
+            return stream()
+
+        async def execute(name, args):
+            executed.append(name)
+            pending.append({"role": "system", "content": "State changed mid-tool"})
+            return ToolExecution({"success": True, "tool": name})
+
+        async def take_steer():
+            return pending.pop(0) if pending else None
+
+        result = await AgentLoop(
+            self.settings, create_stream=create_stream, execute_tool=execute,
+            take_steer=take_steer,
+        ).run(TurnInput([{"role": "user", "content": "go"}]))
+
+        self.assertEqual(result.reply, "Reconsidered.")
+        self.assertEqual(executed, ["first"])
+        tool_messages = [m for m in requests[1] if m["role"] == "tool"]
+        self.assertEqual(len(tool_messages), 2)
+        self.assertTrue(json.loads(tool_messages[0]["content"])["success"])
+        self.assertIn("skipped", json.loads(tool_messages[1]["content"])["error"])
+        self.assertEqual(requests[1][-1]["content"], "State changed mid-tool")
+
+    async def test_last_round_steer_is_deferred_without_old_reply(self):
+        pending = []
+        requests = []
+
+        async def create_stream(settings, messages, schemas, **kwargs):
+            requests.append(messages)
+
+            async def stream():
+                if len(requests) < 8:
+                    yield chunk(calls=[call(0, f"read_{len(requests)}")])
+                else:
+                    pending.append({"role": "system", "content": "Late change"})
+                    yield chunk("Stale reply")
+
+            return stream()
+
+        async def execute(name, args):
+            return ToolExecution({"success": True})
+
+        async def take_steer():
+            return pending.pop(0) if pending else None
+
+        result = await AgentLoop(
+            self.settings, create_stream=create_stream, execute_tool=execute,
+            take_steer=take_steer,
+        ).run(TurnInput([{"role": "user", "content": "go"}]))
+
+        self.assertEqual(len(requests), 8)
+        self.assertEqual(result.outcome, TurnOutcome.STEER_DEFERRED)
+        self.assertEqual(result.reply, "")
+
+    async def test_steer_during_approval_tool_remains_for_another_turn(self):
+        pending = []
+
+        async def create_stream(settings, messages, schemas, **kwargs):
+            async def stream():
+                yield chunk(calls=[call(0, "confirm_booking")])
+            return stream()
+
+        async def execute(name, args):
+            pending.append({"role": "system", "content": "New backend state"})
+            return ToolExecution(
+                {"success": True, "tool": name},
+                approval_event={"type": "approval_request", "request_id": "abc"},
+            )
+
+        async def take_steer():
+            return pending.pop(0) if pending else None
+
+        result = await AgentLoop(
+            self.settings, create_stream=create_stream, execute_tool=execute,
+            take_steer=take_steer,
+        ).run(TurnInput([{"role": "user", "content": "book"}]))
+
+        self.assertEqual(result.outcome, TurnOutcome.AWAITING_APPROVAL)
+        self.assertEqual(result.approval_event["request_id"], "abc")
+        self.assertEqual(len(pending), 1)
 
 
 if __name__ == "__main__":

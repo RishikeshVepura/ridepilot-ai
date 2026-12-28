@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import math
+
 from tools.context import RideTurnContext
 from tools.quote import get_quote_session
 
 
-async def build_ride_state_block(ride_turn_context: RideTurnContext) -> str:
+async def build_ride_state_block(
+    ride_turn_context: RideTurnContext,
+    location_snapshot: dict | None = None,
+) -> str:
     """Summarize authoritative quote and booking state for the model.
 
     A failed quote lookup stays a best-effort context failure. It must not claim
@@ -17,6 +22,58 @@ async def build_ride_state_block(ride_turn_context: RideTurnContext) -> str:
         "this over assumptions, and do not ask again for anything already listed.]"
     )
     lines = [header]
+    if location_snapshot is not None:
+        lines.append(
+            f"- Pickup/drop-off draft version: {location_snapshot['version']}; "
+            f"status: {location_snapshot['status']}."
+        )
+        if location_snapshot["status"] == "CONFIRMED":
+            lines.append("- The rider confirmed both points. Use their saved locations for quotes.")
+        for role, label in (("pickup", "Pickup"), ("dropoff", "Drop-off")):
+            point = location_snapshot[role]
+            selected = point.get("label") if point["status"] == "SELECTED" else None
+            lines.append(f"- {label}: {point['status']}" + (f" — {selected}" if selected else "."))
+            if point["status"] == "NEEDS_DETAIL":
+                lines.append(
+                    f"  Saved query: {point.get('query')}; needed: {point.get('needed_detail')}."
+                )
+                if role == "dropoff" and point.get("needed_detail") == "pickup_required":
+                    pickup = location_snapshot["pickup"]
+                    lat, lng = pickup.get("lat"), pickup.get("lng")
+                    pickup_ready = (
+                        pickup["status"] == "SELECTED"
+                        and lat is not None and lng is not None
+                        and math.isfinite(lat) and math.isfinite(lng)
+                        and -90 <= lat <= 90 and -180 <= lng <= 180
+                    )
+                    if pickup_ready:
+                        lines.append(
+                            "  Pickup is already resolved. The destination intent "
+                            "remains saved for search; do not ask for pickup again."
+                        )
+                    else:
+                        lines.append(
+                            "  Destination intent is saved. Resolve pickup first: offer "
+                            "current location or ask for a pickup address. Do not ask "
+                            "for the destination again or search it before pickup is selected."
+                        )
+            if point["status"] == "NEEDS_REFRESH":
+                lines.append(
+                    f"  Saved query: {point.get('query')}. Previous nearby choices "
+                    "are stale after the pickup changed; search again using "
+                    "the current pickup or ask for an area."
+                )
+            if (
+                point["status"] == "AWAITING_SELECTION"
+                and point.get("last_presented_generation") == point.get("search_generation")
+                and point.get("last_presented_message_id") is not None
+            ):
+                for candidate in point.get("candidates", []):
+                    lines.append(
+                        f"  Option {candidate['ordinal']}: {candidate['label']}"
+                    )
+        if location_snapshot.get("pending_confirmation_version") == location_snapshot["version"]:
+            lines.append("- A pickup-and-drop-off confirmation question is pending for this version.")
 
     if (
         ride_turn_context.quote_session_id is None

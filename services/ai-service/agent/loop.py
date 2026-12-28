@@ -52,6 +52,8 @@ class AgentLoop:
         ) = None,
         create_stream: Callable[..., Awaitable[Any]] = create_llm_stream,
         on_activity: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        take_steer: Callable[[], Awaitable[dict[str, str] | None]] | None = None,
+        before_model_call: Callable[[], Awaitable[None]] | None = None,
         turn_id: str | None = None,
     ) -> None:
         self.settings = settings
@@ -59,8 +61,19 @@ class AgentLoop:
         self.execute_tool = execute_tool
         self.create_stream = create_stream
         self.on_activity = on_activity
+        self.take_steer = take_steer
+        self.before_model_call = before_model_call
         self.turn_id = turn_id or str(uuid.uuid4())
         self.activity_sequence = 0
+
+    async def _apply_steer(self, messages: list[dict[str, Any]]) -> bool:
+        if self.take_steer is None:
+            return False
+        instruction = await self.take_steer()
+        if instruction is None:
+            return False
+        messages.append(instruction)
+        return True
 
     async def _activity(
         self,
@@ -134,6 +147,8 @@ class AgentLoop:
             await self._activity(
                 step_id, "decision", None, "Choosing the next action", "in_progress"
             )
+            if self.before_model_call is not None:
+                await self.before_model_call()
             reply, calls = await self._model_reply(
                 messages, allow_tools=False, round_num=round_num
             )
@@ -158,11 +173,14 @@ class AgentLoop:
         messages = [dict(message) for message in turn.messages]
         seen_actions: set[tuple[str, str]] = set()
         for round_num in range(1, MAX_TOOL_ROUNDS + 1):
+            await self._apply_steer(messages)
             decision_id = f"{self.turn_id}:{round_num}:decision"
             await self._activity(
                 decision_id, "decision", None, "Choosing the next action", "in_progress"
             )
             try:
+                if self.before_model_call is not None:
+                    await self.before_model_call()
                 reply, calls = await self._model_reply(
                     messages, allow_tools=True, round_num=round_num
                 )
@@ -175,6 +193,13 @@ class AgentLoop:
             await self._activity(
                 decision_id, "decision", None, "Choosing the next action", "completed"
             )
+
+            # A model request already in flight cannot see a newly saved event.
+            # Discard that response before acting on its tools or visible text.
+            if await self._apply_steer(messages):
+                if round_num == MAX_TOOL_ROUNDS:
+                    return TurnResult("", TurnOutcome.STEER_DEFERRED)
+                continue
 
             if not calls:
                 if not reply.strip():
@@ -205,10 +230,18 @@ class AgentLoop:
             awaiting_input = False
             approval_event = None
             input_question = ""
+            input_purpose = None
+            input_role = None
+            pending_steer: dict[str, str] | None = None
             for index, call in enumerate(normalized):
                 name = call["function"]["name"]
                 step_id = f"{self.turn_id}:{round_num}:{index}"
                 label = tool_label(name)
+                if (
+                    pending_steer is None and not failed and not awaiting_input
+                    and approval_event is None and self.take_steer is not None
+                ):
+                    pending_steer = await self.take_steer()
                 try:
                     arguments = json.loads(call["function"]["arguments"])
                     if not isinstance(arguments, dict):
@@ -217,7 +250,13 @@ class AgentLoop:
                     arguments = None
 
                 fingerprint = (name, json.dumps(arguments, sort_keys=True))
-                if failed or awaiting_input or approval_event is not None:
+                if pending_steer is not None:
+                    result = {
+                        "success": False, "tool": name,
+                        "error": "skipped because backend state changed",
+                    }
+                    status = "skipped"
+                elif failed or awaiting_input or approval_event is not None:
                     result = {"success": False, "tool": name, "error": "skipped"}
                     status = "skipped"
                 elif index >= MAX_TOOL_CALLS_PER_ROUND:
@@ -273,6 +312,8 @@ class AgentLoop:
                     approval_event = execution.approval_event
                     if awaiting_input:
                         input_question = result["data"]["question"]
+                        input_purpose = execution.input_purpose
+                        input_role = execution.input_role
                     failed = not result.get("success", False)
                     status = (
                         "waiting_for_input" if awaiting_input else
@@ -297,12 +338,34 @@ class AgentLoop:
                     }
                 )
 
+            if pending_steer is not None:
+                # Every proposed call has a result, including calls we skipped,
+                # before the trusted instruction reaches the next model request.
+                messages.append(pending_steer)
+                if round_num == MAX_TOOL_ROUNDS:
+                    return TurnResult("", TurnOutcome.STEER_DEFERRED)
+                continue
             if awaiting_input:
-                return TurnResult(input_question, TurnOutcome.AWAITING_INPUT)
+                if await self._apply_steer(messages):
+                    continue
+                return TurnResult(
+                    input_question, TurnOutcome.AWAITING_INPUT,
+                    input_purpose=input_purpose, input_role=input_role,
+                )
             if approval_event is not None:
+                # The approval request is already persisted. Do not consume a
+                # steer here and hide that protected side effect from the rider.
+                # A committed event stays pending for a separate turn.
                 return TurnResult("", TurnOutcome.AWAITING_APPROVAL, approval_event)
             if failed:
-                return await self._explain_failure(messages, round_num + 1)
+                explanation = await self._explain_failure(messages, round_num + 1)
+                if await self._apply_steer(messages):
+                    if round_num == MAX_TOOL_ROUNDS:
+                        return TurnResult("", TurnOutcome.STEER_DEFERRED)
+                    continue
+                return explanation
 
+        if await self._apply_steer(messages):
+            return TurnResult("", TurnOutcome.STEER_DEFERRED)
         logger.warning("agent turn exhausted %s model rounds", MAX_TOOL_ROUNDS)
         return TurnResult(BUDGET_REPLY, TurnOutcome.BUDGET_EXHAUSTED)

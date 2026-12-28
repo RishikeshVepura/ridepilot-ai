@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class CreateSessionRequest(BaseModel):
@@ -32,6 +32,22 @@ class CreateSessionRequest(BaseModel):
     dropoff_address: str | None = None
     dropoff_lat: float | None = None
     dropoff_lng: float | None = None
+    source_locations_key: str | None = Field(default=None, min_length=1, max_length=80)
+
+    @model_validator(mode="after")
+    def require_complete_keyed_locations(self) -> "CreateSessionRequest":
+        if self.source_locations_key is not None:
+            if self.chat_session_id is None or not all(
+                label and label.strip() for label in (self.pickup_address, self.dropoff_address)
+            ):
+                raise ValueError("a keyed quote requires a chat session and both labels")
+            for value, bound in (
+                (self.pickup_lat, 90), (self.pickup_lng, 180),
+                (self.dropoff_lat, 90), (self.dropoff_lng, 180),
+            ):
+                if value is None or not -bound <= value <= bound:
+                    raise ValueError("a keyed quote requires valid coordinates for both points")
+        return self
 
 
 class SelectQuoteRequest(BaseModel):

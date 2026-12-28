@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import math
 import uuid
 from typing import Any
@@ -16,7 +18,6 @@ from tools.booking import (
 )
 from tools.quote import (
     cancel_quote_session,
-    create_quote_session,
     fetch_quotes,
     select_quote,
 )
@@ -27,27 +28,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "create_quote_session",
-            "description": (
-                "Start a new ride search for the user. Call this once both a "
-                "pickup and dropoff are known (Requirement 1.4). Pickup may be "
-                "the user's current GPS location or an entered address. Provide "
-                "only the address labels; the backend supplies coordinates. "
-                "Never pass or guess latitude/longitude."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pickup_address": {
-                        "type": "string",
-                        "description": "Free-form pickup label, if given.",
-                    },
-                    "dropoff_address": {
-                        "type": "string",
-                        "description": "Free-form dropoff label, if given.",
-                    },
-                },
-                "required": ["dropoff_address"],
-            },
+            "description": "Start a ride search using the saved, confirmed pickup and drop-off.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
     {
@@ -158,6 +140,61 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "search_location",
+            "description": "Search one pickup or drop-off from the rider's exact place or address text. A drop-off is saved without lookup until pickup is selected; if pickup_required is returned, resolve pickup first using the pickup tools and ask a pickup question. Put a rider-stated city in stated_locality; use kind only for a clearly identified restaurant or shop. Results are choices, never an automatic selection.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "enum": ["pickup", "dropoff"]},
+                    "query": {"type": "string"},
+                    "stated_locality": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["restaurant", "shop"]},
+                },
+                "required": ["role", "query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "provide_location_detail",
+            "description": "Resume the saved pickup or drop-off query after the rider answers a missing locality question. Pass the rider's answer; the backend retains the original place name. If drop-off needs pickup_required, resolve pickup instead; this tool cannot bypass the pickup requirement.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "enum": ["pickup", "dropoff"]},
+                    "answer": {"type": "string"},
+                },
+                "required": ["role", "answer"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "select_location_candidate",
+            "description": "Select a numbered choice the rider just named from the currently presented pickup or drop-off list. If both lists are open and the rider did not identify which point, ask which one first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "role": {"type": "string", "enum": ["pickup", "dropoff"]},
+                    "option_number": {"type": "integer", "minimum": 1, "maximum": 10},
+                },
+                "required": ["role", "option_number"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "confirm_pickup_dropoff",
+            "description": "Confirm both selected points only after the current rider message explicitly accepts the saved pickup-and-drop-off confirmation question. The backend checks that question and its version. Takes no arguments.",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "request_human_input",
             "description": (
                 "Ask the rider one specific question when their input is needed "
@@ -171,7 +208,12 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     "question": {
                         "type": "string",
                         "description": "One clear question for the rider.",
-                    }
+                    },
+                    "purpose": {"type": "string", "enum": [
+                        "location_detail", "candidate_selection",
+                        "pickup_dropoff_confirmation",
+                    ]},
+                    "role": {"type": "string", "enum": ["pickup", "dropoff"]},
                 },
                 "required": ["question"],
             },
@@ -228,7 +270,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 # Human input is handled by the agent executor because it pauses a turn.
 TOOL_DISPATCH: dict[str, Any] = {
-    "create_quote_session": create_quote_session,
     "fetch_quotes": fetch_quotes,
     "select_quote": select_quote,
     "cancel_quote_session": cancel_quote_session,
@@ -262,6 +303,12 @@ def validate_tool_call(
         raise ValueError(f"unknown tool '{name}'")
     if not isinstance(arguments, dict):
         raise ValueError("tool arguments must be an object")
+    arguments = dict(arguments)
+    if (name == "request_human_input"
+            and arguments.get("purpose") == "pickup_dropoff_confirmation"):
+        # This purpose always covers the pair. A redundant role must neither
+        # reject the question nor scope its downstream confirmation binding.
+        arguments.pop("role", None)
     properties = schema.get("properties")
     if not isinstance(properties, dict):
         raise ValueError(f"tool '{name}' has an invalid parameter schema")
@@ -278,28 +325,22 @@ def validate_tool_call(
             raise ValueError(
                 f"{key} must be a nonempty string of at most 500 characters"
             )
+        if "enum" in properties[key] and value not in properties[key]["enum"]:
+            raise ValueError(f"{key} has an unsupported value")
+        if properties[key]["type"] == "integer" and (
+            isinstance(value, bool) or not isinstance(value, int)
+            or value < properties[key].get("minimum", value)
+            or value > properties[key].get("maximum", value)
+        ):
+            raise ValueError(f"{key} must be an integer from 1 to 10")
+
+    if name == "request_human_input":
+        purpose = arguments.get("purpose")
+        if purpose == "candidate_selection" and "role" not in arguments:
+            raise ValueError("candidate selection questions require a role")
 
     kwargs = dict(arguments)
-    if name == "create_quote_session":
-        if not arguments.get("dropoff_address"):
-            raise ValueError("dropoff_address is required to start a ride search")
-        if not arguments.get("pickup_address") and (
-            ride_turn_context.pickup_lat is None or ride_turn_context.pickup_lng is None
-        ):
-            raise ValueError("a pickup address or current GPS location is required")
-        kwargs.update(
-            user_id=ride_turn_context.user_id,
-            chat_session_id=ride_turn_context.chat_session_id,
-        )
-        if (
-            ride_turn_context.pickup_lat is not None
-            and ride_turn_context.pickup_lng is not None
-        ):
-            kwargs.update(
-                pickup_lat=ride_turn_context.pickup_lat,
-                pickup_lng=ride_turn_context.pickup_lng,
-            )
-    elif name in _QUOTE_ACTIONS:
+    if name in _QUOTE_ACTIONS:
         if ride_turn_context.quote_session_id is None:
             raise ValueError("there is no active quote session")
         kwargs["quote_session_id"] = ride_turn_context.quote_session_id
@@ -322,12 +363,16 @@ async def execute_tool(
     name: str, arguments: dict[str, Any], ride_turn_context: RideTurnContext,
     *, approved_price_ceiling: float | None = None,
     verification_version: uuid.UUID | str | None = None,
+    quote_is_current: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Execute a validated action and return a result envelope."""
     try:
         kwargs = validate_tool_call(name, arguments, ride_turn_context)
     except ValueError as exc:
         return _err(name, str(exc), failure_kind="invalid_request")
+    if name == "create_quote_session":
+        return _err(name, "confirmed location handling requires the agent executor",
+                    failure_kind="invalid_request")
     if name == "request_human_input":
         return _err(
             name, "human input requests must be handled by the agent executor",
@@ -351,4 +396,6 @@ async def execute_tool(
             approved_price_ceiling=approved_price_ceiling,
             verification_version=verification_version,
         )
+    if name == "create_booking" and quote_is_current is not None:
+        kwargs["quote_is_current"] = quote_is_current
     return await TOOL_DISPATCH[name](**kwargs)
