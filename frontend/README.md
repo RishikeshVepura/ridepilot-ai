@@ -1,25 +1,25 @@
 # RidePilot AI — Frontend
 
-Next.js (App Router) + TypeScript chat interface for the RidePilot AI assistant.
-Per the system design, the frontend talks to **only** the AI Service.
+Next.js App Router and TypeScript chat interface for RidePilot AI. The browser
+uses AI Service APIs for chat, trip locations, ride options, booking, and status.
 
-## What's here (task 7.1)
+## How the chat works
 
-- A chat UI: message transcript (user + assistant bubbles) and a composer.
-- `POST /api/chat/message` to the AI Service, with the SSE response body parsed
-  incrementally so assistant tokens render live as they stream in.
-- The `chat_session_id` is captured from the first response's `session_created`
-  event and reused on later messages while the page remains open. Reloading or
-  reopening the page starts a new chat session.
-
-Tasks 7.2 (ride cards + the `GET /api/stream/...` server-push connection) and
-7.3 (voice STT/TTS) build on this structure — see `hooks/useChat.ts` (exposes
-`userId` / `chatSessionId` and an `onEvent` callback) and `lib/config.ts`
-(`sessionStreamUrl`).
+- Chat replies stream over SSE from `POST /api/chat/message`. A per-session
+  subscription to `GET /api/stream/{user_id}/{chat_session_id}` delivers updates
+  such as ride options, location changes, and ride status.
+- The browser stores the active chat session ID in local storage and reloads the
+  saved transcript and trip-location draft when you return to the page.
+- Select pickup and drop-off from search results or adjust their map pins. You
+  can also use your current location for pickup if you grant browser permission.
+  Confirm both points to request quotes.
+- Compare ride cards, approve a verified booking offer, and follow ride status.
+  Speech input and spoken replies are available in browsers that support them.
 
 ## Configuration
 
-Copy `.env.local.example` to `.env.local` and adjust if needed:
+For local frontend development, use `frontend/.env.local` to override the
+defaults below.
 
 | Variable                     | Default                 | Purpose                          |
 | ---------------------------- | ----------------------- | -------------------------------- |
@@ -31,15 +31,18 @@ Copy `.env.local.example` to `.env.local` and adjust if needed:
 ```
 app/            App Router entry (layout, page, global styles)
 components/      Presentational chat components
-hooks/           useChat — POST + SSE streaming + conversation state
+hooks/           chat and session streams, trip-location actions, speech
 lib/             config, shared types, SSE stream parser
 ```
 
 ## Running
 
-This repo runs in Docker; container lifecycle is owned by the dev scripts. The
-standard Next.js scripts are available once dependencies are installed:
+For the full Docker stack, including database migrations and model and Geoapify
+configuration, follow the [root README quick start](../README.md#quick-start).
+To run Next.js directly, use Node.js 20 and run the commands below from
+`frontend/`.
 
+- `npm ci` — install dependencies from the lockfile
 - `npm run dev` — start the dev server on port 3000
 - `npm run build` / `npm run start` — production build and serve
 

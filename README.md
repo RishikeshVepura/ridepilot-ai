@@ -1,6 +1,6 @@
 # RidePilot AI
 
-An AI-powered ride assistant that helps users search for rides, compare providers, and book. Users chat (typed or voice) with an AI agent that calls backend services through a tool loop; the UI shows replies, a route map, ride options, and ride status.
+An AI-powered ride assistant that helps users confirm pickup and drop-off, compare ride options from simulated providers, and book. The chat accepts text or voice and shows agent progress, maps, ride options, booking approval, and ride status.
 
 ## Architecture
 
@@ -8,29 +8,28 @@ Five containers plus PostgreSQL, orchestrated with `docker-compose`.
 
 | Service | Role | Port |
 |---|---|---|
-| **ai-service** | Central hub. Owns all frontend communication, the LLM tool-calling loop, chat state, and the SSE event stream. | 8001 |
+| **ai-service** | Runs the LLM tool loop and manages chat, location resolution, booking approvals, and SSE streams. | 8001 |
 | **quote-service** | Quote sessions and on-demand parallel provider quotes. | 8002 |
 | **booking-service** | Booking lifecycle: create, verify final price, confirm (idempotent), cancel, and ride-status tracking. | 8003 |
 | **mock-providers** | Simulated Uber / Lyft / Waymo APIs (in-memory, fluctuating prices). | 8004 |
 | **frontend** | Next.js chat UI with streaming, route map, and ride cards. | 3000 |
 | **postgres** | Shared database (each service owns its own tables). | 5433 |
 
-### Request flow (a typical turn)
+### Request flow
 
 ```
-Browser ──POST /api/chat/message──▶ ai-service
-                                      │  loads chat context + injects a "ride state" block
-                                      │  runs the LLM tool-calling loop
-                                      ├─ tool: create_quote_session ─▶ quote-service ─▶ mock-providers
-                                      ├─ tool: fetch_quotes          ─▶ quote-service ─▶ mock-providers
-                                      ├─ tool: select_quote / create_booking / verify / confirm ─▶ booking-service ─▶ mock-providers
-                                      ▼
-Browser ◀──SSE token stream + events (quotes, route map, booking, ride status)── ai-service
+Browser ── chat messages and trip-location actions ──▶ ai-service
+                                                        ├─ address and place lookup ─▶ Geoapify
+                                                        ├─ create_quote_session / fetch_quotes / select_quote ─▶ quote-service
+                                                        └─ create / verify / confirm booking ─▶ booking-service
+Browser ◀── streamed chat replies and per-session updates ── ai-service
 ```
 
-Quotes are fetched on demand. The **booking-service** runs a background worker that polls ride status after confirmation.
+1. The rider finds pickup and drop-off through chat, browser location, or the editable map. The AI Service saves the selected points, and the rider confirms both before quotes can be created.
+2. The agent creates a quote session using the saved coordinates, fetches current prices from the simulated providers via Quote Service, and records the rider's selection there.
+3. Booking Service creates the booking and verifies the final price. The rider explicitly approves that verified offer before confirmation. A background worker then polls the simulated provider for ride status.
 
-Boundary rule: the LLM never touches a database or a provider directly. It can only request named backend tools; the ai-service executes them against the quote/booking services, which are the source of truth.
+The LLM requests named tools. AI Service validates and executes those requests using saved trip state and the Geoapify, Quote Service, and Booking Service integrations.
 
 ## Tech stack
 
@@ -68,15 +67,17 @@ ai-service/
 ├── api/                    # HTTP layer
 │   ├── chat_routes.py      # chat response and session event streams
 │   ├── approval_routes.py  # one-time human approval decision
+│   ├── trip_location_routes.py # saved location draft and rider actions
 │   ├── event_routes.py     # POST /internal/events consumer
 │   └── dependencies.py     # session + service singletons wiring
 ├── agent/                  # transcript, model/tool loop, and tool executor
-├── services/               # ChatService, approval and booking event handling
+├── services/               # chat, location resolution, approvals, booking events
 ├── tools/                  # registered model tools and validated handlers
-├── integrations/           # Quote and Booking Service HTTP clients
-├── repositories/           # ChatRepository — chat session/message/context access
-├── schemas/                # chat + internal-event Pydantic models
-├── models/                 # SQLAlchemy ORM models (chat sessions/messages)
+├── integrations/           # Geoapify, Quote Service, and Booking Service clients
+├── repositories/           # chat, locations, approvals, and agent steering
+├── schemas/                # chat, trip-location, and event payloads
+├── models/                 # SQLAlchemy ORM models
+├── migrations/             # Alembic schema migrations
 ├── db/                     # Database class
 ├── infra/                  # EventBus (SSE pub/sub) + StreamPublisher (typed push API)
 ├── core/                   # logging helpers
@@ -94,9 +95,9 @@ ridepilot-ai/
 │   └── mock-providers/
 ├── frontend/                    # Next.js + TypeScript
 ├── scripts/                     # dev helpers (start/stop/reset)
-├── docs/                        # architecture and design notes
-├── docker-compose.yml           # base compose (production-style)
-├── docker-compose.override.yml  # dev overrides: bind mounts + --reload
+├── docs/                        # observability guide
+├── docker-compose.yml           # base Compose services and ports
+├── docker-compose.override.yml  # development bind mounts
 └── .env.example
 ```
 
@@ -109,10 +110,15 @@ ridepilot-ai/
 
 ```zsh
 cp .env.example .env        # first time only
+```
+
+In the root `.env`, set the model provider variables below and add `GEOAPIFY_API_KEY` to enable live address and place lookup. If you change `POSTGRES_USER`, `POSTGRES_PASSWORD`, or `POSTGRES_DB`, update `DATABASE_URL` to match. Start the stack with the development script.
+
+```zsh
 ./scripts/dev-start.sh
 ```
 
-Then open the UI at http://localhost:3000.
+The script builds the images, waits for PostgreSQL, applies the AI Service and Quote Service migrations, and starts the stack. Open the UI at http://localhost:3000.
 
 ### Choosing how the AI runs
 
@@ -141,19 +147,15 @@ keep that default unless you have a tested reason to change it.
 
 | Script | What it does |
 |---|---|
-| `./scripts/dev-start.sh` | Builds images if needed and starts all containers (with dev bind mounts) |
+| `./scripts/dev-start.sh` | Builds images, applies database migrations, and starts all containers with dev bind mounts |
 | `./scripts/dev-stop.sh` | Stops and removes containers (preserves the database volume) |
-| `./scripts/dev-reset-db.sh` | Wipes the Postgres volume and restarts fresh |
+| `./scripts/dev-reset-db.sh` | Wipes the Postgres volume after confirmation and restarts the database and its clients. Run `./scripts/dev-start.sh` afterward to apply the migrations. |
 
 ## Hot reload (dev)
 
-`docker-compose.override.yml` is applied automatically in development. It bind-mounts each service's source into its container and runs `uvicorn --reload`, so saving a file reloads instantly — no rebuild needed. A rebuild is only required when a service's `requirements.txt` or `Dockerfile` changes.
+`docker-compose.override.yml` bind-mounts the application source. The backend images run Uvicorn with `--reload`. The frontend image runs the Next.js dev server. Rebuild when dependencies or Dockerfiles change.
 
-For a production-style run (no mounts, no reload), use the base compose file only:
-
-```zsh
-docker compose -f docker-compose.yml up -d --build
-```
+Running Compose with just the base file omits the source mounts and still uses the images' development commands. Use `./scripts/dev-start.sh` for a fresh database or after schema changes so both services receive their migrations.
 
 ## Service URLs
 
@@ -171,9 +173,11 @@ docker compose -f docker-compose.yml up -d --build
 - **Streaming chat** — replies stream token by token over Server-Sent Events.
 - **Tool-calling agent** — the model drives the flow by calling backend tools (search, fetch, select, book, verify, confirm, cancel); the backend owns all ids, prices, and coordinates.
 - **Ride-state grounding** — each turn injects an authoritative "current ride state" summary (pickup/dropoff, status, available options) so the model doesn't re-ask or drift.
-- **On-demand quotes** — the agent fetches current options when requested.
+- **Pickup and drop-off** — search addresses and venues, use your browser location for pickup, choose search results, or adjust the map pins. Confirm both points to enable quotes.
+- **On-demand quotes** — the agent fetches current options for the confirmed pickup and drop-off.
+- **Booking approval** — approve the verified offer in chat before the booking is confirmed.
 - **Ride-status tracking** — after confirmation, the booking-service polls provider status and records milestones.
-- **Route map** — the UI renders pickup/dropoff on a Leaflet map once a search starts.
+- **Maps** — edit pickup and drop-off on the trip map and view the route alongside ride options.
 - **Voice** — optional speech input/output in the browser.
 
 ## Configuration
@@ -189,7 +193,10 @@ All configuration is via `.env` (see `.env.example` for the full annotated list)
 | `CHAT_CONTEXT_MESSAGE_LIMIT` | How many recent chat messages are replayed into each LLM turn. |
 | `AI_MAX_TOOL_ROUNDS` / `AI_MAX_TOOL_CALLS_PER_ROUND` | Bounded agent-turn safety limits. |
 | `RIDE_STATUS_POLL_INTERVAL_SECONDS` | Ride-status polling cadence. |
-| `TEST_PICKUP_/DROPOFF_LAT/LNG` | Stand-in coordinates (no geocoding yet). |
+| `GEOAPIFY_API_KEY` | Enables live address and place lookup. |
+| `GEOAPIFY_BASE_URL` / `GEOAPIFY_TIMEOUT_SECONDS` | Geoapify API origin and request timeout. |
+| `GEOAPIFY_NEARBY_RADIUS_M` / `GEOAPIFY_RESULT_LIMIT` | Nearby search radius and result limit. |
+| `TEST_PICKUP_LAT` / `TEST_PICKUP_LNG` / `TEST_DROPOFF_LAT` / `TEST_DROPOFF_LNG` | Legacy booking fallback coordinates. Ride quotes use the saved, confirmed points. |
 | `CORS_ALLOW_ORIGINS` | Browser origins allowed to call the AI Service. |
 | `LOG_LEVEL` | AI Service log verbosity. |
 | `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` | Enables structured Langfuse tracing when both are set. |
@@ -219,9 +226,8 @@ tail -f services/ai-service/logs/ai-service.log
 
 - [Langfuse observability](docs/langfuse-observability.md) — AI turn, LLM
   generation, and tool-call tracing architecture and operations.
-- [Location resolution and confirmed routes](docs/location-resolution-design.md) —
-  proposed design for GPS pickup, Geoapify place search, candidate selection,
-  route confirmation, and backend quote gating. Not implemented yet.
-- [Location resolution implementation contract](docs/location-resolution-implementation.md) —
-  proposed route state, API and SSE payloads, agent tools, Geoapify validation,
-  implementation order, and verification gates. Not implemented yet.
+- [Pickup and drop-off implementation status](location-resolution-tasks.md) —
+  implementation checklist, recorded end-to-end checks with mocked external
+  APIs, and remaining work. Live Geoapify validation is pending.
+- [Frontend guide](frontend/README.md) — chat behavior, browser features, and
+  local frontend development.
