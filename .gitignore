@@ -87,4 +87,11 @@ Thumbs.db
 # Docs (commit individual guides when ready)
 # ======================
 docs/*
+docs/docs-to-readme-todo.md
 !docs/langfuse-observability.md
+docs/location-resolution-design.md
+docs/location-resolution-implementation.md
+docs/location-resolution-code-plan.md
+
+# Local captures from manual Geoapify checks
+.local/geoapify-captures/
