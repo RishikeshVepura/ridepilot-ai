@@ -36,11 +36,12 @@ from tools.context import RideTurnContext
 
 def place(
     label: str, city: str, *, source: str = "places", result_type: str = "place",
+    name: str | None = None,
 ) -> GeoapifyPlace:
     return GeoapifyPlace(
         label=label, lat=33.45, lng=-112.07, city=city, state="Arizona",
         country="United States", result_type=result_type,
-        provider_id=str(uuid.uuid4()), source=source,
+        provider_id=str(uuid.uuid4()), source=source, name=name,
     )
 
 
@@ -202,6 +203,94 @@ class LocationServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.provider.calls[-1][1]["center"], (33.4, -111.9))
         self.assertIsNone(self.provider.calls[-1][1]["city_place_id"])
         self.assertIsNone((await self._row()).dropoff_lat)
+
+    async def test_general_venue_uses_saved_pickup_and_keeps_plausible_choices(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.4, -111.9,
+            source="manual_pin", expected_version=None,
+        )
+        self.provider.forward = [
+            place("Tempe Farmers Market, 805 S Farmer Ave", "Tempe"),
+            place("2000 East Rio Salado Parkway, Tempe, AZ", "Tempe", name="Tempe Marketplace"),
+            place("Tempe Market-Place, 123 Example Rd, Mesa, AZ", "Mesa"),
+        ]
+        result = await self.service.search_point(
+            self.chat_id, "rider", "dropoff", "Tempe Market Place", expected_version=pickup.version,
+        )
+        self.assertEqual(self.provider.calls, [("forward", {
+            "text": "Tempe Market Place", "center": (33.4, -111.9), "radius_m": 20_000,
+        })])
+        self.assertEqual(result.status, "AWAITING_SELECTION")
+        self.assertEqual([item["label"] for item in result.candidates], [
+            "2000 East Rio Salado Parkway, Tempe, AZ", "Tempe Market-Place, 123 Example Rd, Mesa, AZ",
+        ])
+        self.assertIsNone((await self._row()).dropoff_lat)
+
+    async def test_general_venue_with_weak_or_empty_matches_asks_for_detail(self):
+        await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.4, -111.9,
+            source="manual_pin", expected_version=None,
+        )
+        for results in ([], [place("Tempe Farmers Market, 805 S Farmer Ave", "Tempe")]):
+            with self.subTest(results=results):
+                self.provider.forward = results
+                result = await self.service.search_point(
+                    self.chat_id, "rider", "dropoff", "Tempe Marketplace",
+                )
+                self.assertEqual(result.status, "NEEDS_DETAIL")
+                self.assertEqual(result.needed_detail, "unclear_venue")
+                self.assertFalse(result.candidates)
+
+        self.provider.cities = [self._city()]
+        self.provider.forward = []
+        result = await self.service.provide_detail(self.chat_id, "rider", "dropoff", "Phoenix")
+        self.assertEqual(result.error_code, "NO_MATCH")
+        self.assertEqual(self.provider.calls[-2:], [
+            ("cities", {"text": "Phoenix"}),
+            ("forward", {"text": "Tempe Marketplace", "city_place_id": "phoenix-az"}),
+        ])
+
+    async def test_general_fallback_waits_for_locality_on_address_or_unsplit_city(self):
+        await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.4, -111.9,
+            source="manual_pin", expected_version=None,
+        )
+        for query in ("123 Main St", "Tempe Marketplace, Phoenix"):
+            with self.subTest(query=query):
+                result = await self.service.search_point(self.chat_id, "rider", "dropoff", query)
+                self.assertEqual(result.needed_detail, "locality_or_pickup")
+        self.assertFalse(self.provider.calls)
+
+    async def test_pickup_move_discards_in_flight_general_venue_results(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_forward(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return [place("Tempe Marketplace, 2000 East Rio Salado Parkway", "Tempe")]
+
+        self.provider.search_forward = slow_forward
+        await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.4, -111.9,
+            source="manual_pin", expected_version=None,
+        )
+        task = asyncio.create_task(self.service.search_point(
+            self.chat_id, "rider", "dropoff", "Tempe Marketplace",
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            current = await self._row()
+            await self.service.set_pin(
+                self.chat_id, "rider", "pickup", 33.41, -111.9,
+                source="manual_pin", expected_version=current.version,
+            )
+        finally:
+            release.set()
+            result = await task
+        self.assertTrue(result.stale)
+        self.assertEqual(result.status, "NEEDS_REFRESH")
+        self.assertFalse(result.candidates)
 
     async def test_saved_detail_can_resume_after_pickup_is_selected(self):
         first = await self.service.search_point(

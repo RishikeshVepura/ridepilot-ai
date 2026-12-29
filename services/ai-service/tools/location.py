@@ -54,6 +54,9 @@ def _result(name: str, outcome: LocationOutcome, snapshot: dict[str, Any]) -> di
         "Where are you starting from? Use your current location or enter a pickup address."
         if pickup_required else
         "Which numbered option do you mean?" if outcome.status == "AWAITING_SELECTION"
+        else "I couldn't find a clear match near pickup. What city or street address should I search? "
+        "You can also place a drop-off pin."
+        if outcome.needed_detail == "unclear_venue"
         else "Which city or area should I search, or should I use your pickup area?"
         if outcome.status == "NEEDS_DETAIL"
         else "Can you give a more precise address, place, or pin?"

@@ -141,7 +141,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_location",
-            "description": "Search one pickup or drop-off from the rider's exact place or address text. A drop-off is saved without lookup until pickup is selected; if pickup_required is returned, resolve pickup first using the pickup tools and ask a pickup question. Put a rider-stated city in stated_locality; use kind only for a clearly identified restaurant or shop. Results are choices, never an automatic selection.",
+            "description": (
+                "Search one pickup or drop-off from the rider's exact place or address text. "
+                "If pickup_required is returned, resolve pickup before searching the saved drop-off. "
+                "Pass a rider-stated destination city in stated_locality. Otherwise a drop-off venue "
+                "search uses the selected pickup coordinates. Use kind only for a clearly identified "
+                "restaurant or shop. If unclear_venue is returned, ask for a city, address, or pin. "
+                "Search again with search_location if the rider supplies a corrected name or address. "
+                "Results are choices, never an automatic selection."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

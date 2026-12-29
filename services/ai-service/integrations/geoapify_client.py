@@ -64,6 +64,7 @@ class GeoapifyPlace:
     result_type: str
     provider_id: str | None
     source: Literal["geocoding", "places"]
+    name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +117,18 @@ def _place_id(value: str) -> str:
     return value
 
 
+def _circle_filter(lat: float, lng: float, radius_m: int) -> str:
+    if (
+        isinstance(radius_m, bool) or not isinstance(radius_m, int)
+        or not MIN_NEARBY_RADIUS_M <= radius_m <= MAX_NEARBY_RADIUS_M
+    ):
+        raise ValueError(
+            f"radius must be between {MIN_NEARBY_RADIUS_M} and "
+            f"{MAX_NEARBY_RADIUS_M} metres"
+        )
+    return f"circle:{lng},{lat},{radius_m}"
+
+
 def _results(data: Any, key: str) -> list[Any]:
     if not isinstance(data, dict) or not isinstance(data.get(key), list):
         raise GeoapifyError("MALFORMED_RESPONSE")
@@ -142,6 +155,7 @@ def _place_from_properties(properties: Any, source: Literal["geocoding", "places
         ),
         provider_id=_optional_text(properties.get("place_id")),
         source=source,
+        name=_optional_text(properties.get("name")),
     )
 
 
@@ -203,7 +217,13 @@ class GeoapifyClient:
             raise GeoapifyError("MALFORMED_RESPONSE") from None
 
     async def search_forward(
-        self, text: str, *, city_place_id: str | None = None, limit: int | None = None
+        self,
+        text: str,
+        *,
+        city_place_id: str | None = None,
+        center: tuple[float, float] | None = None,
+        radius_m: int | None = None,
+        limit: int | None = None,
     ) -> list[GeoapifyPlace]:
         """Geocode a complete address or a place with unknown category."""
         query = _required_text(text)
@@ -213,6 +233,12 @@ class GeoapifyClient:
         params: dict[str, Any] = {"text": query, "format": "json", "limit": effective_limit}
         if city_place_id is not None:
             params["filter"] = f"place:{_place_id(city_place_id)}"
+        elif center is not None:
+            lat = _coordinate(center[0], latitude=True)
+            lng = _coordinate(center[1], latitude=False)
+            radius = self.settings.nearby_radius_m if radius_m is None else radius_m
+            params["filter"] = _circle_filter(lat, lng, radius)
+            params["bias"] = f"proximity:{lng},{lat}"
         return _normalized_places(
             await self._get("/v1/geocode/search", params), "results", "geocoding",
             effective_limit,
@@ -285,15 +311,7 @@ class GeoapifyClient:
         if city_place_id is not None:
             params["filter"] = f"place:{_place_id(city_place_id)}"
         else:
-            if (
-                isinstance(radius_m, bool) or not isinstance(radius_m, int)
-                or not MIN_NEARBY_RADIUS_M <= radius_m <= MAX_NEARBY_RADIUS_M
-            ):
-                raise ValueError(
-                    f"radius must be between {MIN_NEARBY_RADIUS_M} and "
-                    f"{MAX_NEARBY_RADIUS_M} metres"
-                )
-            params["filter"] = f"circle:{lng},{lat},{radius_m}"
+            params["filter"] = _circle_filter(lat, lng, radius_m)
         return _normalized_places(
             await self._get("/v2/places", params), "features", "places",
             effective_limit,

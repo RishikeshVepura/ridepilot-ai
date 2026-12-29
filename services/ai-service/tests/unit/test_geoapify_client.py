@@ -56,6 +56,22 @@ class GeoapifyClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0].url.params["filter"], "countrycode:us")
         self.assertEqual([city.place_id for city in cities], ["phoenix-az", "phoenix-or"])
 
+    async def test_forward_venue_uses_pickup_circle_and_normalizes_provider_name(self):
+        results, requests = await self._call((200, {"results": [{
+            "name": "Tempe Marketplace", "formatted": "2000 East Rio Salado Parkway, Tempe, AZ",
+            "lat": 33.43, "lon": -111.90, "result_type": "amenity",
+        }]}), "search_forward", "Tempe Marketplace", center=(33.4, -111.9))
+        self.assertEqual(requests[0].url.path, "/v1/geocode/search")
+        self.assertEqual(requests[0].url.params["filter"], "circle:-111.9,33.4,20000")
+        self.assertEqual(requests[0].url.params["bias"], "proximity:-111.9,33.4")
+        self.assertEqual(results[0].name, "Tempe Marketplace")
+
+    async def test_forward_explicit_city_takes_precedence_over_pickup_circle(self):
+        _, requests = await self._call((200, {"results": []}), "search_forward",
+            "Tempe Marketplace", city_place_id="tempe-az", center=(33.4, -111.9))
+        self.assertEqual(requests[0].url.params["filter"], "place:tempe-az")
+        self.assertNotIn("bias", requests[0].url.params)
+
     async def test_city_scoped_places_keep_boundary_even_with_pickup_bias(self):
         places, requests = await self._call((200, {"features": [{
             "type": "Feature", "properties": {

@@ -49,6 +49,12 @@ COORDINATE_QUERY = re.compile(
     r"^\s*\(?\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\)?\s*$"
 )
 ADDRESS_QUERY = re.compile(r"^\s*\d+[A-Za-z]?(?:[-/]\d+)?\s+[^,]+,")
+INCOMPLETE_STREET_QUERY = re.compile(
+    r"^\d+[A-Za-z]?(?:[-/]\d+)?\s+.+\s+"
+    r"(?:st|street|ave|avenue|rd|road|dr|drive|blvd|boulevard|ln|lane|"
+    r"ct|court|pl|place|pkwy|parkway|way|ter|terrace|cir|circle|hwy|highway)\.?$",
+    re.I,
+)
 PICKUP_AREA_ANSWERS = frozenset({
     "near me", "nearby", "use my pickup", "use current location",
     "use my current location", "my current location",
@@ -206,6 +212,10 @@ def _eligible(places: list[GeoapifyPlace], city: GeoapifyCity | None) -> list[Ge
                 continue
         allowed.append(place)
     return allowed
+
+
+def _normalized_venue_name(name: str) -> str:
+    return re.sub(r"[\W_]+", "", name.casefold())
 
 
 async def _current_reply_to_question(
@@ -393,6 +403,9 @@ class LocationService:
             lat, lng = map(float, coordinate_match.groups())
             _coords(lat, lng)
 
+        can_search_nearby = stated_locality is None and not is_street_address and (
+            kind is not None or ("," not in query and not INCOMPLETE_STREET_QUERY.fullmatch(query))
+        )
         async with self.session_factory() as session:
             async with session.begin():
                 repo = TripLocationRepository(session)
@@ -406,11 +419,7 @@ class LocationService:
                         expected_version=row.version,
                     )
                     return _outcome(row, role)
-                nearby_anchor = (
-                    pickup_center
-                    if role == "dropoff" and kind is not None
-                    and stated_locality is None else None
-                )
+                nearby_anchor = pickup_center if can_search_nearby else None
                 nearby_radius_m = getattr(
                     getattr(self.provider, "settings", None),
                     "nearby_radius_m", DEFAULT_NEARBY_RADIUS_M,
@@ -424,10 +433,7 @@ class LocationService:
                 if role == "dropoff" and pickup_center is None:
                     repo.need_detail(row, role, generation, "pickup_required")
                     return _outcome(row, role)
-                if stated_locality is None and (
-                    (kind is not None and pickup_center is None)
-                    or (kind is None and not is_street_address)
-                ):
+                if stated_locality is None and nearby_anchor is None and not is_street_address:
                     repo.need_detail(row, role, generation, "locality_or_pickup")
                     return _outcome(row, role)
 
@@ -469,11 +475,25 @@ class LocationService:
                     places = await self.provider.search_forward(
                         f"{query}, {stated_locality}", city_place_id=city.place_id
                     )
+            elif nearby_anchor is not None:
+                places = await self.provider.search_forward(
+                    query, center=nearby_anchor, radius_m=nearby_radius_m,
+                )
             else:
                 places = await self.provider.search_forward(
                     query, city_place_id=city.place_id if city else None,
                 )
             eligible = _eligible(places, city)
+            if nearby_anchor is not None and kind is None:
+                name = _normalized_venue_name(query)
+                eligible = [
+                    item for item in eligible
+                    if name and _normalized_venue_name(item.name or item.label.partition(",")[0]) == name
+                ]
+                if not eligible:
+                    return await self._save_detail(
+                        chat_session_id, user_id, role, generation, "unclear_venue",
+                    )
             error_code = (
                 None if eligible else "LOW_PRECISION" if places else "NO_MATCH"
             )
