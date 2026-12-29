@@ -31,6 +31,7 @@ try {
   });
   const api = process.env.L8_AI_URL;
   const requests = [];
+  const chatSessions = [];
   ws.onmessage = async evt => {
     const msg=JSON.parse(evt.data);
     if (msg.id) {
@@ -43,6 +44,9 @@ try {
     const url=new URL(request.url);
     if(url.origin===origin || url.origin===api) {
       if(request.postData && url.pathname.endsWith("/actions")) requests.push(JSON.parse(request.postData));
+      if (url.origin === api && request.postData && url.pathname === "/api/chat/message") {
+        chatSessions.push(JSON.parse(request.postData).chat_session_id);
+      }
       return send("Fetch.continueRequest",{requestId});
     }
     await send("Fetch.failRequest",{requestId,errorReason:"BlockedByClient"});
@@ -111,21 +115,35 @@ try {
   assert.equal(await ev("document.querySelectorAll('.location-choice').length"),3);
   await script([{text:"Pickup at Taco Boy’s saved.",pause:true}]);
   const count = requests.length;
+  await ev(`(() => {
+    const fetchOriginal = window.fetch;
+    const controller = new AbortController();
+    window.interruptLocationReply = () => controller.abort();
+    window.fetch = (url, options) => {
+      if (options?.method === "POST" && String(url).endsWith("/actions")) {
+        window.fetch = fetchOriginal;
+        return fetchOriginal(url, {...options, signal: controller.signal});
+      }
+      return fetchOriginal(url, options);
+    };
+  })()`);
   await click("Choose");
   await until(()=>requests.length>count,"candidate selection sent");
   await until(async()=> (await (await fetch(api+"/test/pause")).json()).started,"model paused");
-  await send("Page.reload",{ignoreCache:true});
-  await until(()=>has("Review locations"),"reloaded");
+  await ev("window.interruptLocationReply()");
   await fetch(api+"/test/release",{method:"POST"});
-  await until(()=>has("Pickup at Taco Boy’s saved."),"saved reply restored");
+  await until(()=>has("Pickup at Taco Boy’s saved."),"saved reply after interruption");
   assert.equal(await ev("document.body.innerText.split('Pickup at Taco Boy’s saved.').length-1"),1);
   await click("Review locations");
   await script([tool("create_quote_session"),tool("fetch_quotes"),{text:"Captured-location ride options ready."}]);
   await click("Confirm pickup and drop-off");
   await until(()=>has("Captured-location ride options ready."),"quote workflow");
   await until(()=>has("$18.25"),"ride provider results");
+  const sessionId = chatSessions[0];
+  assert.ok(sessionId);
+  assert.ok(chatSessions.every(id => id === sessionId));
   const before = await ev(`(async()=>{
-    const id=localStorage.getItem('ridepilot_chat_session_id:demo_user');
+    const id=${JSON.stringify(sessionId)};
     return (await fetch(${JSON.stringify(api)}+'/api/trip-locations/'+id+'?user_id=demo_user')).json();
   })()`);
   assert.equal(before.pickup.lat,33.4233767);
@@ -138,7 +156,7 @@ try {
   await until(()=>has("Confirm pickup and drop-off"),"pin edit clears confirmation");
   assert.equal(await has("$18.25"),false);
   const stale = await ev(`(async()=>{
-    const id=localStorage.getItem('ridepilot_chat_session_id:demo_user');
+    const id=${JSON.stringify(sessionId)};
     return (await fetch(${JSON.stringify(api)}+'/api/trip-locations/'+id+'/actions',{method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({
         ...${JSON.stringify(selected)},action_id:crypto.randomUUID()
@@ -147,7 +165,7 @@ try {
   assert.equal(stale,409);
   await pause();
   ws.close();
-  console.log("PASS saved-response UI: 5 Phoenix branches, 3 Tempe address candidates, numbered/card choice, pins, confirmation, exact quote coordinates, reload and stale action");
+  console.log("PASS saved-response UI: 5 Phoenix branches, 3 Tempe address candidates, numbered/card choice, pins, confirmation, exact quote coordinates, interrupted reply and stale action");
 } finally {
   chrome.kill();
   await wait(500);

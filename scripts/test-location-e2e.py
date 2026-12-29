@@ -101,18 +101,22 @@ with tempfile.TemporaryDirectory(prefix="ridepilot-l8-", dir="/private/tmp") as 
         env["PYTHONPATH"] = "services/ai-service"
         run(sys.executable, "-c", """
 import asyncio
+import os
 from sqlalchemy import text
 from db.database import database
 async def check():
     async with database.engine.connect() as conn:
-        row = (await conn.execute(text(
+        rows = (await conn.execute(text(
             "SELECT status, confirmed_version, quote_session_id FROM trip_locations"
-        ))).one()
-        assert row.status != 'CONFIRMED'
-        assert row.confirmed_version is None and row.quote_session_id is None
-        assert (await conn.execute(text(
+        ))).all()
+        assert rows
+        assert all(row.status != 'CONFIRMED' for row in rows)
+        assert all(row.confirmed_version is None and row.quote_session_id is None for row in rows)
+        quote_links = (await conn.execute(text(
             "SELECT quote_session_id FROM chat_sessions"
-        ))).scalar_one() is None
+        ))).scalars().all()
+        assert len(quote_links) == (1 if os.environ["L8_REPLAY_CAPTURES"] == "1" else 2)
+        assert all(link is None for link in quote_links)
     await database.engine.dispose()
 asyncio.run(check())
 """, env=env)

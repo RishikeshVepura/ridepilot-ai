@@ -31,6 +31,7 @@ try {
   });
   const api = process.env.L8_AI_URL;
   const requests = [];
+  const chatSessions = [];
   ws.onmessage = async evt => {
     const msg=JSON.parse(evt.data);
     if (msg.id) {
@@ -43,6 +44,9 @@ try {
     const url=new URL(request.url);
     if(url.origin===origin || url.origin===api) {
       if(request.postData && url.pathname.endsWith("/actions")) requests.push(JSON.parse(request.postData));
+      if (url.origin === api && request.postData && url.pathname === "/api/chat/message") {
+        chatSessions.push(JSON.parse(request.postData).chat_session_id);
+      }
       return send("Fetch.continueRequest",{requestId});
     }
     await send("Fetch.failRequest",{requestId,errorReason:"BlockedByClient"});
@@ -102,6 +106,7 @@ try {
   const tool = (name,args={}) => ({tool:name,args});
   const chat = async text => {
     await pause();
+    await until(() => ev("!!document.querySelector('textarea') && Object.keys(document.querySelector('textarea')).some(key => key.startsWith('__reactProps'))"), "chat hydrated");
     await ev(`(() => {const input=document.querySelector('textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(input,${JSON.stringify(text)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
     await until(()=>ev("!!document.querySelector('button[type=submit]:not([disabled])')"),"chat send enabled");
     await ev("document.querySelector('button[type=submit]').click()");
@@ -130,14 +135,24 @@ try {
   await until(()=>has("Olive Garden Phoenix branch 1"),"cross-city candidates");
   await script([{text:"Phoenix branch saved.",pause:true}]);
   const countBeforeSelection = requests.length;
+  await ev(`(() => {
+    const fetchOriginal = window.fetch;
+    const controller = new AbortController();
+    window.interruptLocationReply = () => controller.abort();
+    window.fetch = (url, options) => {
+      if (options?.method === "POST" && String(url).endsWith("/actions")) {
+        window.fetch = fetchOriginal;
+        return fetchOriginal(url, {...options, signal: controller.signal});
+      }
+      return fetchOriginal(url, options);
+    };
+  })()`);
   await click("Choose");
   await until(()=>requests.length > countBeforeSelection,"selection request sent");
   await until(async () => (await (await fetch(api+"/test/pause")).json()).started,"action model paused");
-  await pause();
-  await send("Page.reload",{ignoreCache:true});
-  await until(()=>has("Review locations"),"reloaded browser");
+  await ev("window.interruptLocationReply()");
   await fetch(api+"/test/release",{method:"POST"});
-  await until(()=>has("Phoenix branch saved."),"detached reply after reload");
+  await until(()=>has("Phoenix branch saved."),"saved reply after interruption");
   assert.equal(await ev("document.body.innerText.split('Phoenix branch saved.').length-1"),1);
 
   await script([
@@ -157,9 +172,12 @@ try {
   await until(()=>has("Choose a nearby branch again."),"new nearby search");
   // Drive authenticated browser HTTP for the correction race while the same
   // session SSE updates the actual location panel.
+  const sessionId = chatSessions[0];
+  assert.ok(sessionId);
+  assert.ok(chatSessions.every(id => id === sessionId));
   const move = async lat => ev(`(async()=>{
     const base=${JSON.stringify(api)};
-    const id=localStorage.getItem('ridepilot_chat_session_id:demo_user');
+    const id=${JSON.stringify(sessionId)};
     const draft=await (await fetch(base+'/api/trip-locations/'+id+'?user_id=demo_user')).json();
     const response=await fetch(base+'/api/trip-locations/'+id+'/actions',{method:'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify({user_id:'demo_user',
@@ -188,16 +206,30 @@ try {
   await fetch(process.env.L8_QUOTE_URL+"/test/release",{method:"POST"});
   await until(()=>has("Pickup or drop-off changed while I was replying."),"stale quote response handled");
   const state = await ev(`(async()=>{
-    const id=localStorage.getItem('ridepilot_chat_session_id:demo_user');
+    const id=${JSON.stringify(sessionId)};
     return (await fetch(${JSON.stringify(api)}+'/api/trip-locations/'+id+'?user_id=demo_user')).json();
   })()`);
   assert.equal(state.confirmed_version,null);
   assert.equal(await has("$18.25"),false);
+
+  const legacyKey = JSON.stringify("ridepilot_chat_session_id:demo_user");
+  assert.equal(await ev(`localStorage.getItem(${legacyKey})`), null);
+  await ev(`localStorage.setItem(${legacyKey}, ${JSON.stringify(sessionId)})`);
+  await ev("window.previousChatPage = true");
+  await send("Page.reload", {ignoreCache:true});
+  await until(() => ev("!window.previousChatPage && !!document.querySelector('textarea')"), "reloaded browser");
+  await script([{text:"This is a fresh chat."}]);
+  await chat("Start a new chat");
+  await until(() => has("This is a fresh chat."), "fresh chat reply");
+  assert.ok(chatSessions.at(-1));
+  assert.notEqual(chatSessions.at(-1), sessionId);
+  assert.equal(await has("Refreshed branch saved."), false);
+  assert.equal(await ev(`localStorage.getItem(${legacyKey})`), sessionId);
   await pause();
   ws.close();
 
 
-  console.log("PASS browser → real AI tools → real Quote Service → PostgreSQL; GPS, nearby/cross-city venue, numbered choice, address, quote offers, disconnect/reload");
+  console.log("PASS browser → real AI tools → real Quote Service → PostgreSQL; locations, quote offers, interrupted reply, and fresh chat on reload");
 
 } finally {
   chrome.kill();

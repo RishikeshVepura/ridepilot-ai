@@ -8,8 +8,8 @@ uses AI Service APIs for chat, trip locations, ride options, booking, and status
 - Chat replies stream over SSE from `POST /api/chat/message`. A per-session
   subscription to `GET /api/stream/{user_id}/{chat_session_id}` delivers updates
   such as ride options, location changes, and ride status.
-- The browser stores the active chat session ID in local storage and reloads the
-  saved transcript and trip-location draft when you return to the page.
+- Reloading or reopening the page starts a fresh chat. The first message or
+  location action creates a session that is reused while the page stays open.
 - Select pickup and drop-off from search results or adjust their map pins. You
   can also use your current location for pickup if you grant browser permission.
   Confirm both points to request quotes.

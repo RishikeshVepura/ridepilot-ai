@@ -6,9 +6,7 @@
  *
  * Responsibilities (task 7.1):
  *   - Hold the transcript of user + assistant messages.
- *   - Track the chat_session_id: null until the first response's
- *     `session_created` event, then reused on every subsequent message so the
- *     backend keeps the same conversation (design section 7).
+ *   - Keep the active chat session in memory for the lifetime of the page.
  *   - POST a message and read the SSE response body incrementally, appending
  *     `token` content to a live assistant message as it streams in, which is
  *     how the AI's cheapest/fastest summary surfaces (Requirement 2.4).
@@ -19,7 +17,7 @@
  * `onEvent` callback surfaces every parsed server event for future handlers.
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 import { USER_ID, chatMessageUrl, chatSessionsUrl, messagesUrl } from "@/lib/config";
 import { readTurn } from "@/lib/sse";
@@ -66,7 +64,7 @@ export interface UseChatResult {
   messages: ChatMessage[];
   /** True while a send is in flight (request open or tokens streaming). */
   isStreaming: boolean;
-  /** The current chat session id, or null before the first reply. */
+  /** The current chat session id, or null before a session is created. */
   chatSessionId: string | null;
   userId: string;
   /** Last error message, or null. */
@@ -96,17 +94,14 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
   // without waiting for a re-render.
   const chatSessionIdRef = useRef<string | null>(null);
 
-  const sessionKey = `ridepilot_chat_session_id:${USER_ID}`;
   const creating = useRef<Promise<string> | null>(null);
   const sending = useRef(false);
   const restoreRequest = useRef(0);
 
-  const rememberSession = useCallback((id: string | null) => {
+  const updateSession = useCallback((id: string | null) => {
     chatSessionIdRef.current = id;
     setChatSessionId(id);
-    if (id) window.localStorage.setItem(sessionKey, id);
-    else window.localStorage.removeItem(sessionKey);
-  }, [sessionKey]);
+  }, []);
 
   const ensureSession = useCallback(async () => {
     if (chatSessionIdRef.current) return chatSessionIdRef.current;
@@ -118,12 +113,12 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         });
         if (!res.ok) throw new Error("Could not start your chat.");
         const data = await res.json();
-        rememberSession(data.chat_session_id);
+        updateSession(data.chat_session_id);
         return data.chat_session_id as string;
       })().finally(() => { creating.current = null; });
     }
     return creating.current;
-  }, [rememberSession]);
+  }, [updateSession]);
 
   const restoreMessages = useCallback(async (session = chatSessionIdRef.current, expectedMessage?: string | null) => {
     if (!session || sending.current) return false;
@@ -136,7 +131,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         const response = await fetch(before ? `${url}&before=${encodeURIComponent(before)}` : url, { cache: "no-store" });
         if (chatSessionIdRef.current !== session || request !== restoreRequest.current || sending.current) return false;
         if (response.status === 404 || response.status === 403) {
-          rememberSession(null);
+          updateSession(null);
           setMessages([WELCOME_MESSAGE]);
           return false;
         }
@@ -166,15 +161,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
       // Leave the current transcript in place until the next reconnect.
       return false;
     }
-  }, [rememberSession]);
-
-  useEffect(() => {
-    const id = window.localStorage.getItem(sessionKey);
-    if (id) {
-      rememberSession(id);
-      void restoreMessages(id);
-    }
-  }, [rememberSession, restoreMessages, sessionKey]);
+  }, [updateSession]);
 
   const receiveActionReply = useCallback((event: TokenEvent) => {
     const id = event.message_id ?? (event.turn_id ? `reply_${event.turn_id}` : null);
@@ -313,7 +300,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
               break;
             }
             case "session_created": {
-              rememberSession(event.chat_session_id);
+              updateSession(event.chat_session_id);
               break;
             }
             case "token": {
@@ -363,7 +350,7 @@ export function useChat(options: UseChatOptions = {}): UseChatResult {
         if (finished) void restoreMessages();
       }
     },
-    [appendToAssistant, applyActivity, ensureSession, finalizeAssistant, onEvent, rememberSession, restoreMessages],
+    [appendToAssistant, applyActivity, ensureSession, finalizeAssistant, onEvent, restoreMessages, updateSession],
   );
 
   return {

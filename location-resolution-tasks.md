@@ -147,6 +147,9 @@ Python tests run in a virtual environment and mock every external API call.
 
 ### L7 — Build the chat, candidate, GPS, and map UI
 
+- **Current session behavior:** Reloading starts a new chat. The browser
+  recovers interrupted location replies while the current page stays open.
+
 - **Status:** Implemented. Production build and mocked mobile browser checks
   passed, including marker drag, GPS, stale actions, and reload.
 - [x] Add a version-aware `useTripLocations` hook, shared SSE turn reader,
