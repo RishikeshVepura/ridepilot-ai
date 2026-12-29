@@ -32,6 +32,8 @@ try {
   const api = process.env.L8_AI_URL;
   const requests = [];
   const chatSessions = [];
+  let holdDropoffMove = false;
+  let heldDropoffRequest;
   ws.onmessage = async evt => {
     const msg=JSON.parse(evt.data);
     if (msg.id) {
@@ -43,7 +45,14 @@ try {
     const {requestId,request}=msg.params;
     const url=new URL(request.url);
     if(url.origin===origin || url.origin===api) {
-      if(request.postData && url.pathname.endsWith("/actions")) requests.push(JSON.parse(request.postData));
+      if (request.postData && url.pathname.endsWith("/actions")) {
+        const body = JSON.parse(request.postData);
+        requests.push(body);
+        if (holdDropoffMove && body.action.type === "move_pin" && body.action.role === "dropoff") {
+          heldDropoffRequest = requestId;
+          return;
+        }
+      }
       if (url.origin === api && request.postData && url.pathname === "/api/chat/message") {
         chatSessions.push(JSON.parse(request.postData).chat_session_id);
       }
@@ -76,6 +85,16 @@ try {
     return until(()=>ev(`(() => {const btn=Array.from(document.querySelectorAll('button')).find(x=>x.textContent.trim()===${JSON.stringify(label)}&&x.getBoundingClientRect().width&&!x.disabled&&Object.keys(x).some(k=>k.startsWith('__reactProps'))); if(!btn)return false;btn.click();return true})()`), "button "+label);
   };
   const has=phrase=>ev(`document.body.innerText.includes(${JSON.stringify(phrase)})`);
+  const hasTripLine = () => ev("!!document.querySelector('.trip-location-map .trip-location-map__line')");
+  const selectedPinsFit = () => ev(`(() => {
+    const map = document.querySelector('.trip-location-map').getBoundingClientRect();
+    const markers = [...document.querySelectorAll('.location-map-pin--selected')];
+    return markers.length === 2 && markers.every(marker => {
+      const bounds = marker.getBoundingClientRect();
+      return bounds.width > 0 && bounds.left >= map.left && bounds.right <= map.right
+        && bounds.top >= map.top && bounds.bottom <= map.bottom;
+    });
+  })()`);
   await until(()=>has("Review locations"),"mobile review button");
   await click("Review locations");
   await until(()=>has("Use current location"),"mobile review panel");
@@ -122,10 +141,41 @@ try {
   await until(()=>has("Second branch selected."),"numbered selection");
   await click("Review locations");
   await until(()=>has("Olive Garden Tempe branch 2"),"selected drop-off");
+  assert.equal(await hasTripLine(), false);
+  await until(selectedPinsFit, "both selected pins fit when the mobile map opens");
   await script([tool("create_quote_session"),tool("fetch_quotes"),{text:"Your ride options are ready."}]);
   await click("Confirm pickup and drop-off");
   await until(()=>has("Your ride options are ready."),"quote turn");
   await until(()=>has("$18.25"),"real Quote Service offers");
+  await until(hasTripLine, "confirmed line on the editable map");
+  assert.equal(await ev("document.querySelectorAll('.leaflet-container').length"), 1);
+  await send("Emulation.setDeviceMetricsOverride", {width:1280,height:900,deviceScaleFactor:1,mobile:false});
+  await until(() => ev("window.innerWidth === 1280 && !!document.querySelector('.trip-location-map__line')"),
+    "confirmed line on desktop");
+  assert.equal(await ev("document.querySelectorAll('.leaflet-container').length"), 1);
+  await send("Emulation.setDeviceMetricsOverride", {width:390,height:844,deviceScaleFactor:1,mobile:true});
+  await click("Close map");
+  await until(()=>has("View trip map"),"confirmed map remains reachable on mobile");
+  await click("View trip map");
+  await click("Fit all pins");
+  await until(selectedPinsFit, "both confirmed pins are in view");
+  const dropoffMarker = await ev(`(() => {
+    const b = document.querySelector('.location-map-pin--dropoff').getBoundingClientRect();
+    return {x:b.x+15,y:b.y+12};
+  })()`);
+  holdDropoffMove = true;
+  await send("Input.dispatchMouseEvent", {type:"mousePressed", ...dropoffMarker, button:"left", buttons:1, clickCount:1});
+  const dragTarget = {x:dropoffMarker.x-24, y:dropoffMarker.y+14};
+  await send("Input.dispatchMouseEvent", {type:"mouseMoved", ...dragTarget, button:"left", buttons:1});
+  await until(() => ev("getComputedStyle(document.querySelector('.trip-location-map__line')).visibility === 'hidden'"),
+    "line hides while dragging drop-off");
+  await send("Input.dispatchMouseEvent", {type:"mouseReleased", ...dragTarget, button:"left", clickCount:1});
+  await until(() => heldDropoffRequest, "drop-off move waits for save");
+  await until(async () => !await hasTripLine(), "line stays hidden while drop-off move is pending");
+  holdDropoffMove = false;
+  await send("Fetch.continueRequest", {requestId:heldDropoffRequest});
+  await until(()=>has("Confirm pickup and drop-off"),"moving drop-off clears confirmation");
+  assert.equal(await hasTripLine(), false);
   await click("Close map");
   await script([
     tool("search_location",{role:"dropoff",query:"Olive Garden",kind:"restaurant",stated_locality:"Phoenix"}),
@@ -198,11 +248,14 @@ try {
   await click("Choose");
   await until(()=>has("Refreshed branch saved."),"refreshed selection");
   await click("Review locations");
+  assert.equal(await hasTripLine(), false);
   await fetch(process.env.L8_QUOTE_URL+"/test/delay-create",{method:"POST"});
   await script([tool("create_quote_session"),{text:"The points changed. Please review them."}]);
   await click("Confirm pickup and drop-off");
   await until(async () => (await (await fetch(process.env.L8_QUOTE_URL+"/test/held")).json()).held,"quote response held after commit");
+  await until(hasTripLine, "reconfirmation redraws the line before quotes arrive");
   await move(33.407);
+  await until(async () => !await hasTripLine(), "moving pickup clears the line");
   await fetch(process.env.L8_QUOTE_URL+"/test/release",{method:"POST"});
   await until(()=>has("Pickup or drop-off changed while I was replying."),"stale quote response handled");
   const state = await ev(`(async()=>{
@@ -210,7 +263,17 @@ try {
     return (await fetch(${JSON.stringify(api)}+'/api/trip-locations/'+id+'?user_id=demo_user')).json();
   })()`);
   assert.equal(state.confirmed_version,null);
+  assert.equal(await hasTripLine(), false);
   assert.equal(await has("$18.25"),false);
+
+  await script([
+    tool("search_location", {role:"dropoff", query:"33.6, -112.1"}),
+    {text:"Farther drop-off saved."},
+  ]);
+  await chat("Change drop-off to 33.6, -112.1");
+  await until(()=>has("Pin at 33.600000, -112.100000"), "replacement coordinates are shown");
+  await until(selectedPinsFit, "replacing a selected endpoint refits the map");
+  assert.equal(await hasTripLine(), false);
 
   const legacyKey = JSON.stringify("ridepilot_chat_session_id:demo_user");
   assert.equal(await ev(`localStorage.getItem(${legacyKey})`), null);

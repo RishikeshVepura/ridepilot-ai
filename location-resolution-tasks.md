@@ -161,8 +161,8 @@ Python tests run in a virtual environment and mock every external API call.
   and a usable narrow-screen chat/map layout.
 - **Done when:** frontend checks cover GPS success/failure, card and numbered
   chat choices, pin movement, stale-version refresh, confirmation
-  invalidation, reload, and narrow-screen review. Existing post-quote
-  `RouteMapView` remains a separate display.
+  invalidation, reload, and narrow-screen review. The editable map also draws
+  the line between confirmed endpoints. Moving a point clears the line.
 
 ### L8 — Verify the full flow with external APIs mocked
 

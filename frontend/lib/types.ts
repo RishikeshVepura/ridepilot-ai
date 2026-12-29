@@ -158,9 +158,7 @@ export interface RoutePoint {
 }
 
 /**
- * Pickup + dropoff coordinates for the route map, pushed once the quote session
- * is created. Until geocoding exists these are fixed test coordinates, so the
- * same route renders regardless of the typed address.
+ * Confirmed pickup and drop-off coordinates pushed when a quote session is created.
  */
 export interface RouteMapEvent {
   type: "route_map";
@@ -218,14 +216,6 @@ export interface BookingState {
   updatedAt: number;
 }
 
-/** The pickup/dropoff route rendered on the map, or null before route_map. */
-export interface MapRoute {
-  pickup: RoutePoint;
-  dropoff: RoutePoint;
-  /** Epoch ms the route was received (used to re-fit the map on change). */
-  updatedAt: number;
-}
-
 export type PointRole = "pickup" | "dropoff";
 
 export interface LocationCandidate extends RoutePoint {
@@ -250,6 +240,7 @@ export interface TripLocations {
   chat_session_id: string;
   version: number;
   confirmed_version: number | null;
+  confirmed_pickup_dropoff: Record<PointRole, RoutePoint> | null;
   status: string;
   pickup: DraftPoint;
   dropoff: DraftPoint;

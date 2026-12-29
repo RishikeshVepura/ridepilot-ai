@@ -28,7 +28,6 @@ import { useEffect, useRef, useState } from "react";
 import { sessionStreamUrl } from "@/lib/config";
 import type {
   BookingState,
-  MapRoute,
   Quote,
   RideCard,
   RideStatusEntry,
@@ -54,8 +53,6 @@ export interface UseSessionStreamResult {
   rideStatuses: RideStatusEntry[];
   /** Current booking state, or null before any booking_update. */
   booking: BookingState | null;
-  /** Pickup/dropoff route for the map, or null before any route_map. */
-  route: MapRoute | null;
   /** True once a booking has been created — hides ride cards. */
   isBooked: boolean;
   /** True while the EventSource connection is open. */
@@ -82,11 +79,9 @@ export function useSessionStream(
   const [rideCards, setRideCards] = useState<RideCard[]>([]);
   const [rideStatuses, setRideStatuses] = useState<RideStatusEntry[]>([]);
   const [booking, setBooking] = useState<BookingState | null>(null);
-  const [route, setRoute] = useState<MapRoute | null>(null);
   const [isBooked, setIsBooked] = useState(false);
   const [connected, setConnected] = useState(false);
   const [cardsVersion, setCardsVersion] = useState<number>();
-  const [routeVersion, setRouteVersion] = useState<number>();
   const handlers = useRef({ onEvent, onConnect });
   handlers.current = { onEvent, onConnect };
 
@@ -119,7 +114,6 @@ export function useSessionStream(
     // Nothing to stream until the backend has minted a chat session id.
     cardsRef.current.clear();
     setRideCards([]);
-    setRoute(null);
     setBooking(null);
     setRideStatuses([]);
     setIsBooked(false);
@@ -130,7 +124,6 @@ export function useSessionStream(
     const url = sessionStreamUrl(userId, chatSessionId);
     const source = new EventSource(url);
     let latestCardsVersion = -1;
-    let latestRouteVersion = -1;
 
     source.onopen = () => {
       setConnected(true);
@@ -179,16 +172,6 @@ export function useSessionStream(
             },
           ]);
           break;
-        case "route_map":
-          if (event.confirmed_version === undefined || event.confirmed_version < latestRouteVersion) break;
-          latestRouteVersion = event.confirmed_version;
-          setRouteVersion(event.confirmed_version);
-          setRoute({
-            pickup: event.pickup,
-            dropoff: event.dropoff,
-            updatedAt: Date.now(),
-          });
-          break;
         case "booking_created":
           setIsBooked(true);
           break;
@@ -212,7 +195,6 @@ export function useSessionStream(
     rideCards: confirmedVersion != null && cardsVersion === confirmedVersion ? rideCards : [],
     rideStatuses,
     booking,
-    route: (confirmedVersion != null && routeVersion === confirmedVersion) || isBooked ? route : null,
     isBooked,
     connected,
   };

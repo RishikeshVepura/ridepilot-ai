@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
-import { MapContainer, Marker, Popup, TileLayer, useMap, useMapEvents } from "react-leaflet";
+import { MapContainer, Marker, Polyline, Popup, TileLayer, useMapEvents } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
 import type { LocationAction, LocationCandidate, PointRole, TripLocations } from "@/lib/types";
 
@@ -40,23 +40,29 @@ function MapControls({ positions, fitKey, focused, placing, busy, onPlace }: {
   const fit = useRef("");
   const moved = useRef(false);
   const controls = useRef<HTMLDivElement>(null);
+  const [hasViewport, setHasViewport] = useState(false);
   useEffect(() => {
     if (controls.current) L.DomEvent.disableClickPropagation(controls.current);
   }, []);
   useMapEvents({ dragstart: () => { moved.current = true; } });
   useEffect(() => {
-    const observer = new ResizeObserver(() => map.invalidateSize({ pan: false }));
-    observer.observe(map.getContainer());
+    const container = map.getContainer();
+    const observer = new ResizeObserver(() => {
+      const visible = container.clientWidth > 0 && container.clientHeight > 0;
+      if (visible) map.invalidateSize({ pan: false });
+      setHasViewport(visible);
+    });
+    observer.observe(container);
     return () => observer.disconnect();
   }, [map]);
   useEffect(() => {
-    if (!positions.length || fit.current === fitKey) return;
+    if (!hasViewport || !positions.length || fit.current === fitKey) return;
     if (!fit.current || !moved.current) map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 });
     fit.current = fitKey;
-  }, [fitKey, map, positions]);
+  }, [fitKey, hasViewport, map, positions]);
   useEffect(() => {
-    if (focused) map.setView([focused.lat, focused.lng], Math.max(14, map.getZoom()));
-  }, [focused, map]);
+    if (hasViewport && focused) map.setView([focused.lat, focused.lng], Math.max(14, map.getZoom()));
+  }, [focused, hasViewport, map]);
   return <div ref={controls} className="location-map-tools">
     {positions.length > 0 && <button type="button" onClick={() =>
       map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 })}>Fit all pins</button>}
@@ -76,37 +82,57 @@ export default function TripLocationMap({ draft, focused, placing, busy, onActio
   onFocus: (candidate: LocationCandidate) => void;
   onPlaced: () => void;
 }) {
-  const [dragged, setDragged] = useState<Partial<Record<PointRole, Position>>>({});
-  useEffect(() => { if (!busy) setDragged({}); }, [busy]);
+  const map = useRef<L.Map>(null);
+  const [pendingPositions, setPendingPositions] = useState<Partial<Record<PointRole, Position>>>({});
+  useEffect(() => { if (!busy) setPendingPositions({}); }, [busy]);
+  const confirmed =
+    draft?.confirmed_version != null && !pendingPositions.pickup && !pendingPositions.dropoff
+      ? draft.confirmed_pickup_dropoff
+      : null;
   const candidates = roles.flatMap(role => draft?.[role].status === "AWAITING_SELECTION"
     ? draft[role].candidates.map(candidate => ({ role, candidate })) : []);
   const points = roles.flatMap(role => {
     const point = draft?.[role];
     if (point?.status !== "SELECTED" || point.lat === null || point.lng === null) return [];
-    return [{ role, label: point.label ?? role, position: dragged[role] ?? [point.lat, point.lng] as Position }];
+    const savedPosition: Position = [point.lat, point.lng];
+    return [{ role, label: point.label ?? role, savedPosition, position: pendingPositions[role] ?? savedPosition }];
   });
   const positions = [...points.map(p => p.position), ...candidates.map(({ candidate }) =>
     [candidate.lat, candidate.lng] as Position)];
-  const fitKey = [...points.map(p => p.role), ...candidates.map(c => c.candidate.candidate_id)].join(":");
+  const fitKey = [
+    ...points.map(point => `${point.role}:${point.savedPosition.join(",")}`),
+    ...candidates.map(({ candidate }) => candidate.candidate_id),
+  ].join(":");
   return (
-    <MapContainer center={positions[0] ?? world} zoom={positions.length ? 13 : 2}
+    <MapContainer ref={map} center={positions[0] ?? world} zoom={positions.length ? 13 : 2}
       className="trip-location-map" scrollWheelZoom={false} aria-label="Pickup and drop-off map">
       <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' />
+      {confirmed && <Polyline
+        positions={[[confirmed.pickup.lat, confirmed.pickup.lng], [confirmed.dropoff.lat, confirmed.dropoff.lng]]}
+        className="trip-location-map__line"
+        pathOptions={{ color: "#5b8cff", weight: 3, dashArray: "6 8" }}
+        interactive={false}
+      />}
       <MapControls positions={positions} fitKey={fitKey} focused={focused} placing={placing} busy={busy}
         onPlace={(lat, lng) => {
           if (!placing) return;
+          setPendingPositions(prev => ({ ...prev, [placing]: [lat, lng] }));
           void onAction({ type: "place_pin", role: placing, lat, lng });
           onPlaced();
         }} />
       {points.map(point => <Marker key={point.role} position={point.position} draggable={!placing}
         title={point.role === "pickup" ? "Pickup pin" : "Drop-off pin"}
         icon={icon(point.role === "pickup" ? "P" : "D", point.role, true)}
-        eventHandlers={{ dragend: event => {
-          const pos = (event.target as L.Marker).getLatLng().wrap();
-          setDragged(prev => ({ ...prev, [point.role]: [pos.lat, pos.lng] }));
-          void onAction({ type: "move_pin", role: point.role, lat: pos.lat, lng: pos.lng });
-        } }}><Popup>{point.label}</Popup></Marker>)}
+        eventHandlers={{
+          dragstart: () => map.current?.getContainer().classList.add("trip-location-map--dragging-pin"),
+          dragend: event => {
+            const pos = (event.target as L.Marker).getLatLng().wrap();
+            setPendingPositions(prev => ({ ...prev, [point.role]: [pos.lat, pos.lng] }));
+            map.current?.getContainer().classList.remove("trip-location-map--dragging-pin");
+            void onAction({ type: "move_pin", role: point.role, lat: pos.lat, lng: pos.lng });
+          },
+        }}><Popup>{point.label}</Popup></Marker>)}
       {candidates.map(({ candidate, role }) => <Marker key={candidate.candidate_id}
         position={[candidate.lat, candidate.lng]} title={candidate.label}
         icon={icon(String(candidate.ordinal), role, false, focused?.candidate_id === candidate.candidate_id)}

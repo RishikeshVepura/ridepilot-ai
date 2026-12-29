@@ -12,7 +12,8 @@ uses AI Service APIs for chat, trip locations, ride options, booking, and status
   location action creates a session that is reused while the page stays open.
 - Select pickup and drop-off from search results or adjust their map pins. You
   can also use your current location for pickup if you grant browser permission.
-  Confirm both points to request quotes.
+  Confirm both points to draw a line between them on the same map and request
+  quotes. Moving either pin clears the line until you confirm again.
 - Compare ride cards, approve a verified booking offer, and follow ride status.
   Speech input and spoken replies are available in browsers that support them.
 

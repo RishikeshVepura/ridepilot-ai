@@ -37,7 +37,6 @@ import { BookingApprovalCard } from "./BookingApprovalCard";
 import { MessageList } from "./MessageList";
 import { RideCards } from "./RideCards";
 import { RideStatusPanel } from "./RideStatusPanel";
-import { RouteMap } from "./RouteMap";
 import { LocationCandidateCards } from "./LocationCandidateCards";
 import { TripLocationPanel } from "./TripLocationPanel";
 
@@ -157,7 +156,6 @@ export function ChatWindow() {
     rideCards,
     rideStatuses,
     booking,
-    route,
     isBooked,
   } = useSessionStream(userId, chatSessionId, locations.draft?.confirmed_version,
     handleActionEvent, () => {
@@ -205,7 +203,8 @@ export function ChatWindow() {
     }
   }, [rideStatuses, speak]);
 
-  const hasUpdates = rideCards.length > 0 || booking !== null || rideStatuses.length > 0 || route !== null;
+  const hasUpdates = rideCards.length > 0 || booking !== null || rideStatuses.length > 0;
+  const mapLabel = locations.draft?.confirmed_version != null ? "View trip map" : "Review locations";
 
   return (
     <div className="app">
@@ -255,7 +254,7 @@ export function ChatWindow() {
 
         <button type="button" className="mobile-location-toggle" ref={openMapButton}
           aria-expanded={locationOpen} aria-controls="location-review" onClick={() => setLocationOpen(open => !open)}>
-          {locationOpen ? "Hide locations" : "Review locations"}
+          {locationOpen ? "Hide locations" : mapLabel}
         </button>
         <MessageList messages={messages} choices={choiceCards} approvalTurnId={approval?.turn_id} approvalCard={approval ? (
           <BookingApprovalCard
@@ -296,9 +295,6 @@ export function ChatWindow() {
                 ? () => void locations.resume() : undefined} />
           </div>
           {hasUpdates && <h2 className="ride-options-heading">{isBooked ? "Your ride" : "Ride options"}</h2>}
-          <RouteMap route={route} />
-          {/* Ride cards are only useful while comparing options.
-              Once a booking is created they fade out — only the map stays. */}
           {!isBooked && <RideCards cards={rideCards} />}
           <RideStatusPanel booking={booking} rideStatuses={rideStatuses} />
         </div>

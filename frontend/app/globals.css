@@ -891,108 +891,6 @@ body {
   }
 }
 
-/* Route map ---------------------------------------------------------------- */
-.route-map {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: var(--radius);
-  background: linear-gradient(180deg, var(--surface) 0%, var(--bg-elevated) 100%);
-  border: 1px solid var(--border);
-  box-shadow: var(--shadow-sm);
-  animation: bubble-in 0.3s cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.route-map__header {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-dim);
-}
-
-.route-map__legend {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.route-map__swatch {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-}
-
-.route-map__swatch--pickup {
-  background: var(--success);
-  box-shadow: 0 0 8px rgba(45, 223, 155, 0.6);
-}
-
-.route-map__swatch--dropoff {
-  background: var(--accent);
-  box-shadow: 0 0 8px var(--accent-glow);
-}
-
-/* The Leaflet canvas. A fixed height keeps the map from collapsing; the rounded
-   corners clip the tiles to match the surrounding card. */
-.route-map__canvas {
-  height: 240px;
-  width: 100%;
-  border-radius: 10px;
-  overflow: hidden;
-  z-index: 0;
-}
-
-.route-map__placeholder {
-  height: 240px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 10px;
-  background: var(--surface-2);
-  color: var(--text-dim);
-  font-size: 13px;
-}
-
-/* Custom div-icon marker: a coloured dot with a soft glow + white ring. */
-.route-map__pin {
-  display: block;
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  background: var(--pin, var(--accent));
-  border: 2px solid #fff;
-  box-shadow: 0 0 0 2px rgba(0, 0, 0, 0.25), 0 0 10px var(--pin, var(--accent));
-}
-
-/* Keep Leaflet's popups/controls legible on the dark theme. */
-.route-map .leaflet-container {
-  background: var(--surface-2);
-  font: inherit;
-}
-
-.route-map .leaflet-popup-content-wrapper,
-.route-map .leaflet-popup-tip {
-  background: var(--surface-3);
-  color: var(--text);
-  box-shadow: var(--shadow-md);
-}
-
-.route-map .leaflet-popup-content {
-  margin: 8px 12px;
-  font-size: 13px;
-}
-
-.route-map .leaflet-control-attribution {
-  background: rgba(10, 12, 16, 0.7);
-  color: var(--text-faint);
-}
-
-.route-map .leaflet-control-attribution a {
-  color: var(--text-dim);
-}
 /* Booking approval appears in the same chat flow as its waiting activity. */
 .approval-card {
   flex: 0 1 auto;
@@ -1225,6 +1123,7 @@ body {
   border-radius: 12px;
   isolation: isolate;
 }
+.trip-location-map--dragging-pin .trip-location-map__line { visibility: hidden; }
 .location-map-tools {
   position: absolute;
   top: 10px;
