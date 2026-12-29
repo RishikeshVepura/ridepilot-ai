@@ -10,10 +10,17 @@ const roles = ["pickup", "dropoff"] as const;
 const world: [number, number] = [20, 0];
 
 function icon(text: string, role: PointRole, selected: boolean, focused = false) {
+  const badge = document.createElement("span");
+  badge.className = "location-map-pin__badge";
+  const label = document.createElement("span");
+  label.className = "location-map-pin__label";
+  label.textContent = text;
+  badge.append(label);
   return L.divIcon({
-    html: text,
+    html: badge,
     className: `location-map-pin location-map-pin--${role}${selected ? " location-map-pin--selected" : ""}${focused ? " location-map-pin--focused" : ""}`,
-    iconSize: [30, 30], iconAnchor: [15, 15], popupAnchor: [0, -15],
+    // The badge's tip sits at the horizontal center, 2 px above the bottom.
+    iconSize: [30, 30], iconAnchor: [15, 28], popupAnchor: [0, -24],
   });
 }
 
@@ -52,7 +59,7 @@ function MapControls({ positions, fitKey, focused, placing, busy, onPlace }: {
   }, [focused, map]);
   return <div ref={controls} className="location-map-tools">
     {positions.length > 0 && <button type="button" onClick={() =>
-      map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 })}>Show all</button>}
+      map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 })}>Fit all pins</button>}
     {placing && <button type="button" disabled={busy} onClick={() => {
       const center = map.getCenter().wrap();
       onPlace(center.lat, center.lng);
