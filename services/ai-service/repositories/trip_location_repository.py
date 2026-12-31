@@ -52,6 +52,10 @@ class InvalidTransition(TripLocationError):
     pass
 
 
+class StaleReplacement(InvalidTransition):
+    """The candidate card belongs to a superseded replacement search."""
+
+
 class ActionConflict(TripLocationError):
     pass
 
@@ -144,6 +148,7 @@ class TripLocationRepository:
             raise StaleVersion(row.version)
 
     async def _invalidate_confirmation(self, row: TripLocations) -> None:
+        row.location_replacement_options = None
         row.pending_confirmation_version = None
         row.pending_confirmation_message_id = None
         row.confirmed_version = None
@@ -297,6 +302,26 @@ class TripLocationRepository:
         self._update_status(row)
         return True
 
+    def begin_replacement_search(
+        self, row: TripLocations, role: Role, query: str, *,
+        kind: str | None, stated_locality: str | None,
+    ) -> str:
+        """Reserve a search without changing the selected trip or its version."""
+        search_id = str(uuid.uuid4())
+        row.location_replacement_options = {
+            "search_id": search_id, "role": role, "trip_version": row.version,
+            "query": query, "kind": kind, "stated_locality": stated_locality,
+            "candidates": [],
+        }
+        return search_id
+
+    @staticmethod
+    def current_replacement_options(row: TripLocations) -> dict[str, Any] | None:
+        options = row.location_replacement_options
+        if options is not None and options["trip_version"] == row.version:
+            return options
+        return None
+
     async def select_candidate(
         self,
         row: TripLocations,
@@ -320,9 +345,44 @@ class TripLocationRepository:
         )
         if candidate is None:
             raise InvalidTransition("candidate is no longer current")
+        return await self._apply_candidate(row, role, candidate)
+
+    async def apply_replacement(
+        self, row: TripLocations, role: Role, candidate: dict[str, Any],
+    ) -> bool:
+        """Apply a replacement already checked against the current chat list."""
+        for field in ("query", "kind", "stated_locality", "needed_detail",
+                      "last_presented_generation", "last_presented_message_id"):
+            setattr(row, f"{role}_{field}", None)
+        setattr(row, f"{role}_candidates", [])
+        setattr(row, f"{role}_search_generation", getattr(row, f"{role}_search_generation") + 1)
+        if role == "pickup":
+            row.pickup_gps_accuracy_m = None
+            row.pickup_gps_captured_at = None
+        return await self._apply_candidate(row, role, candidate)
+
+    async def choose_replacement_candidate(
+        self, row: TripLocations, role: Role, search_id: uuid.UUID, candidate_id: uuid.UUID,
+        *, expected_version: int,
+    ) -> bool:
+        """Validate a browser choice from a displayed replacement list."""
+        self.require_version(row, expected_version)
+        options = self.current_replacement_options(row)
+        if (options is None or options["role"] != role or options["search_id"] != str(search_id)
+                or not options.get("question_id")):
+            raise StaleReplacement("this replacement list is no longer current")
+        candidate = next((item for item in options["candidates"]
+                          if item["candidate_id"] == str(candidate_id)), None)
+        if candidate is None:
+            raise StaleReplacement("this replacement is no longer in the list")
+        return await self.apply_replacement(row, role, candidate)
+
+    async def _apply_candidate(
+        self, row: TripLocations, role: Role, candidate: dict[str, Any],
+    ) -> bool:
         await self._invalidate_confirmation(row)
         setattr(row, f"{role}_status", "SELECTED")
-        setattr(row, f"{role}_selected_candidate_id", candidate_id)
+        setattr(row, f"{role}_selected_candidate_id", uuid.UUID(candidate["candidate_id"]))
         setattr(row, f"{role}_lat", candidate["lat"])
         setattr(row, f"{role}_lng", candidate["lng"])
         setattr(row, f"{role}_label", candidate["label"])
@@ -442,6 +502,7 @@ class TripLocationRepository:
             _coordinate(lat, lng)
             snapshot[role] = {"lat": lat, "lng": lng, "label": label}
         row.confirmed_pickup_dropoff = snapshot
+        row.location_replacement_options = None
         row.pending_confirmation_version = None
         row.pending_confirmation_message_id = None
         row.version += 1

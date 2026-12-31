@@ -144,11 +144,15 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             "description": (
                 "Search one pickup or drop-off from the rider's exact place or address text. "
                 "If pickup_required is returned, resolve pickup before searching the saved drop-off. "
-                "Pass a rider-stated destination city in stated_locality. Otherwise a drop-off venue "
-                "search uses the selected pickup coordinates. Use kind only for a clearly identified "
+                "Pass a rider-stated city in stated_locality. An initial nearby drop-off search uses "
+                "the selected pickup. Nearby alternatives use the selected point for that role. "
+                "Use kind only for a clearly identified "
                 "restaurant or shop. If unclear_venue is returned, ask for a city, address, or pin. "
                 "Search again with search_location if the rider supplies a corrected name or address. "
-                "Results are choices, never an automatic selection."
+                "A search for an already selected point keeps that point and returns replacement "
+                "choices. Ask the rider to choose using request_human_input with candidate_selection "
+                "and the search role. If a replacement search asks for the city, wait for the rider "
+                "and use provide_location_detail with their exact answer."
             ),
             "parameters": {
                 "type": "object",
@@ -166,7 +170,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "provide_location_detail",
-            "description": "Resume the saved pickup or drop-off query after the rider answers a missing locality question. Pass the rider's answer; the backend retains the original place name. If drop-off needs pickup_required, resolve pickup instead; this tool cannot bypass the pickup requirement.",
+            "description": "Resume a saved pickup or drop-off query, including a replacement search, after the rider answers its locality question. Pass the rider's exact answer; the backend retains the original address or place name. If drop-off needs pickup_required, resolve pickup instead.",
             "parameters": {
                 "type": "object",
                 "properties": {

@@ -140,7 +140,7 @@ class LocationToolTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["version"], 4)
         service.provide_detail.assert_awaited_once_with(
             self.context.chat_session_id, "rider", "dropoff", "Phoenix",
-            expected_version=2,
+            expected_version=2, user_message_id=None,
         )
 
     async def test_version_change_after_search_is_rejected(self) -> None:

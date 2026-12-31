@@ -132,8 +132,8 @@ try {
   await until(async()=> (await (await fetch(api+"/test/pause")).json()).started,"model paused");
   await ev("window.interruptLocationReply()");
   await fetch(api+"/test/release",{method:"POST"});
-  await until(()=>has("Pickup at Taco Boy’s saved."),"saved reply after interruption");
-  assert.equal(await ev("document.body.innerText.split('Pickup at Taco Boy’s saved.').length-1"),1);
+  await until(()=>has("Are both locations correct?"),"saved confirmation question after interruption");
+  assert.equal(await ev("document.body.innerText.split('Are both locations correct?').length-1"),1);
   await click("Review locations");
   await script([tool("create_quote_session"),tool("fetch_quotes"),{text:"Captured-location ride options ready."}]);
   await click("Confirm pickup and drop-off");

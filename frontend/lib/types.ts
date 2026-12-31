@@ -221,7 +221,6 @@ export type PointRole = "pickup" | "dropoff";
 export interface LocationCandidate extends RoutePoint {
   candidate_id: string;
   ordinal: number;
-  generation: number;
 }
 
 export interface DraftPoint {
@@ -239,15 +238,23 @@ export interface DraftPoint {
 export interface TripLocations {
   chat_session_id: string;
   version: number;
+  updated_at: string;
   confirmed_version: number | null;
   confirmed_pickup_dropoff: Record<PointRole, RoutePoint> | null;
   status: string;
   pickup: DraftPoint;
   dropoff: DraftPoint;
+  replacement_options?: {
+    role: PointRole;
+    search_id: string;
+    message_id: string;
+    candidates: LocationCandidate[];
+  } | null;
 }
 
 export type LocationAction =
   | { type: "select_candidate"; role: PointRole; candidate_id: string }
+  | { type: "select_replacement_candidate"; role: PointRole; search_id: string; candidate_id: string }
   | { type: "place_pin" | "move_pin"; role: PointRole; lat: number; lng: number }
   | { type: "change_point"; role: PointRole }
   | { type: "submit_gps"; role: "pickup"; lat: number; lng: number; accuracy_m: number; captured_at: string }

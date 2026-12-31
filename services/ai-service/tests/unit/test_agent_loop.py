@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 
 from agent.loop import AgentLoop
-from agent.types import ToolExecution, TurnInput, TurnOutcome
+from agent.types import RequiredHumanInput, ToolExecution, TurnInput, TurnOutcome
 from core.llm_config import LLMSettings
 
 
@@ -37,6 +37,108 @@ class AgentLoopTests(unittest.IsolatedAsyncioTestCase):
             max_tokens=128,
             temperature=0.3,
         )
+
+    async def test_required_input_after_selection_skips_bundled_confirmation(self):
+        required = RequiredHumanInput(
+            "Are both locations correct?", "pickup_dropoff_confirmation", location_version=9,
+        )
+        schemas = [
+            {"type": "function", "function": {"name": name}}
+            for name in ("select_location_candidate", "request_human_input", "confirm_pickup_dropoff")
+        ]
+        requests = []
+        executed = []
+
+        async def create_stream(settings, messages, offered, **kwargs):
+            requests.append((messages, offered))
+
+            async def stream():
+                if len(requests) == 1:
+                    yield chunk(calls=[
+                        call(0, "select_location_candidate"),
+                        call(1, "confirm_pickup_dropoff"),
+                    ])
+                else:
+                    yield chunk(calls=[call(0, "request_human_input", json.dumps(required.arguments))])
+
+            return stream()
+
+        async def execute(name, arguments):
+            executed.append((name, arguments))
+            if name == "select_location_candidate":
+                return ToolExecution(
+                    {"success": True, "data": {"next_action": required.as_next_action()}},
+                    required_human_input=required,
+                )
+            return ToolExecution({"success": True}, awaiting_input=True, input_purpose=required.purpose)
+
+        result = await AgentLoop(
+            self.settings, tool_schemas=schemas, execute_tool=execute, create_stream=create_stream,
+        ).run(TurnInput([{"role": "user", "content": "option 1"}]))
+        self.assertEqual(executed, [
+            ("select_location_candidate", {}), ("request_human_input", required.arguments),
+        ])
+        self.assertEqual(requests[1][1], [schemas[1]])
+        self.assertEqual(json.loads(requests[1][0][-1]["content"])["error"], "skipped")
+        self.assertEqual(result.reply, required.question)
+        self.assertEqual(result.outcome, TurnOutcome.AWAITING_INPUT)
+        self.assertEqual(result.question_location_version, 9)
+
+    async def test_required_input_from_card_uses_backend_fallback_for_invalid_model_responses(self):
+        required = RequiredHumanInput(
+            "Are both locations correct?", "pickup_dropoff_confirmation", location_version=10,
+        )
+        for response in (
+            chunk("Does this look correct?"),
+            chunk(calls=[call(0, "confirm_pickup_dropoff")]),
+            chunk(calls=[call(0, "request_human_input", '{"purpose":"candidate_selection"}')]),
+            chunk(calls=[call(0, "request_human_input", "{")]),
+            ConnectionError("model unavailable"),
+        ):
+            with self.subTest(response=response):
+                executed = []
+
+                async def create_stream(*args, **kwargs):
+                    async def stream():
+                        if isinstance(response, Exception):
+                            raise response
+                        yield response
+                    return stream()
+
+                async def execute(name, arguments):
+                    executed.append((name, arguments))
+                    return ToolExecution({"success": True}, awaiting_input=True)
+
+                result = await AgentLoop(
+                    self.settings, create_stream=create_stream, execute_tool=execute,
+                ).run(TurnInput([{"role": "user", "content": "Follow up"}], required))
+                self.assertEqual(executed, [("request_human_input", required.arguments)])
+                self.assertEqual(result.reply, required.question)
+                self.assertEqual(result.input_purpose, required.purpose)
+                self.assertEqual(result.question_location_version, 10)
+
+    async def test_advisory_next_action_does_not_gate_the_model(self):
+        responses = [
+            chunk(calls=[call(0, "search_location")]),
+            chunk("I found a match."),
+        ]
+
+        async def create_stream(*args, **kwargs):
+            async def stream():
+                yield responses.pop(0)
+            return stream()
+
+        async def execute(name, arguments):
+            self.assertEqual(name, "search_location")
+            return ToolExecution({"success": True, "data": {
+                "next_action": {"tool": "request_human_input", "arguments": {"purpose": "location_detail"}},
+            }})
+
+        result = await AgentLoop(
+            self.settings, create_stream=create_stream, execute_tool=execute,
+        ).run(TurnInput([{"role": "user", "content": "Find this place"}]))
+        self.assertEqual(result.outcome, TurnOutcome.COMPLETED)
+        self.assertEqual(result.reply, "I found a match.")
 
     async def test_tool_round_text_is_not_visible(self):
         requests = []

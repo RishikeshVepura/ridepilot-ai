@@ -11,8 +11,8 @@ import logging
 import math
 import re
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -64,6 +64,14 @@ CONFIRMATION_REPLIES = frozenset({
     "confirm pickup and drop off", "pickup and dropoff are correct",
     "pickup and drop off are correct", "looks good",
 })
+NUMBERED_REPLACEMENT_REPLY = re.compile(
+    r"(?:(?:please )?(?:switch to|change to|use|choose|pick|select|go with|take|"
+    r"i['’]ll take|i want|let['’]s go with) )?"
+    r"(?:(?P<role>pickup|pick up|dropoff|drop off|drop-off|destination) )?"
+    r"(?:option |number |#)?(?P<number>10|[1-9]|one|two|three|four|five|six|seven|eight|nine|ten)"
+    r"(?: please)?[.!]?", re.I,
+)
+OPTION_WORDS = "one two three four five six seven eight nine ten".split()
 
 
 @dataclass(frozen=True)
@@ -78,6 +86,8 @@ class LocationOutcome:
     error_code: str | None
     locality_options: tuple[str, ...] = ()
     stale: bool = False
+    replacement_search_id: str | None = None
+    replacement_detail_query: str | None = None
 
 
 def _role(role: str) -> Role:
@@ -166,9 +176,22 @@ def location_snapshot(row: TripLocations) -> dict[str, Any]:
     if (row.status != "CONFIRMED" and row.pickup_status == "SELECTED"
             and row.dropoff_status == "SELECTED"):
         next_actions.append({"type": "confirm_pickup_dropoff"})
+    replacement = TripLocationRepository.current_replacement_options(row)
+    replacement_options = None
+    if replacement and replacement.get("question_id") and replacement["candidates"]:
+        replacement_options = {
+            "role": replacement["role"],
+            "search_id": replacement["search_id"],
+            "message_id": replacement["question_id"],
+            "candidates": [
+                {key: candidate[key] for key in ("candidate_id", "ordinal", "label", "lat", "lng")}
+                for candidate in replacement["candidates"]
+            ],
+        }
     return {
         "chat_session_id": str(row.chat_session_id),
         "version": row.version,
+        "updated_at": row.updated_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
         "status": row.status,
         "pickup": {
             **_point_snapshot(row, "pickup"),
@@ -180,6 +203,7 @@ def location_snapshot(row: TripLocations) -> dict[str, Any]:
         "confirmed_version": row.confirmed_version,
         "confirmed_pickup_dropoff": row.confirmed_pickup_dropoff,
         "pending_confirmation_version": row.pending_confirmation_version,
+        "replacement_options": replacement_options,
         "next_actions": next_actions,
     }
 
@@ -273,6 +297,7 @@ class LocationService:
     async def save_agent_question(
         self, chat_session_id: uuid.UUID, user_id: str, question: str,
         *, purpose: str | None, role: Role | None, expected_version: int,
+        replacement_search_id: str | None = None,
     ) -> uuid.UUID:
         """Save a question and its location binding before showing it to the rider."""
         async with self.session_factory() as session:
@@ -283,9 +308,23 @@ class LocationService:
                 if purpose == "pickup_dropoff_confirmation":
                     if row.pickup_status != "SELECTED" or row.dropoff_status != "SELECTED":
                         raise InvalidTransition("both points must be selected before asking for confirmation")
-                if purpose == "candidate_selection":
-                    if role is None or getattr(row, f"{role}_status") != "AWAITING_SELECTION":
-                        raise InvalidTransition("there is no current candidate list for this point")
+                replacement = None
+                if replacement_search_id is not None:
+                    replacement = repo.current_replacement_options(row)
+                    if (replacement is None or replacement["search_id"] != replacement_search_id
+                            or replacement["role"] != role):
+                        raise InvalidTransition("this replacement search is no longer current")
+                    valid_question = (
+                        purpose == "candidate_selection" and replacement["candidates"]
+                    ) or (
+                        purpose == "location_detail" and replacement.get("needed_detail")
+                    )
+                    if not valid_question:
+                        raise InvalidTransition("this question does not match the replacement search")
+                elif purpose == "candidate_selection" and (
+                    role is None or getattr(row, f"{role}_status") != "AWAITING_SELECTION"
+                ):
+                    raise InvalidTransition("there is no current candidate list for this point")
                 for point_role in ("pickup", "dropoff"):
                     setattr(row, f"{point_role}_last_presented_message_id", None)
                 message = ChatMessage(
@@ -295,7 +334,9 @@ class LocationService:
                 )
                 session.add(message)
                 await session.flush()
-                if purpose == "candidate_selection":
+                if replacement is not None:
+                    row.location_replacement_options = {**replacement, "question_id": str(message.id)}
+                elif purpose == "candidate_selection":
                     setattr(row, f"{role}_last_presented_generation", getattr(row, f"{role}_search_generation"))
                     setattr(row, f"{role}_last_presented_message_id", message.id)
                 row.pending_confirmation_message_id = (
@@ -317,25 +358,15 @@ class LocationService:
                 repo = TripLocationRepository(session)
                 row = await repo.get_owned(chat_session_id, user_id, for_update=True)
                 repo.require_version(row, expected_version)
-                if (
-                    getattr(row, f"{role}_status") != "AWAITING_SELECTION"
-                    or getattr(row, f"{role}_last_presented_generation")
-                    != getattr(row, f"{role}_search_generation")
-                ):
-                    raise InvalidTransition("these choices were not presented or are no longer current")
-                question_id = getattr(row, f"{role}_last_presented_message_id")
-                if question_id is None or await _current_reply_to_question(
-                    session, chat_session_id, question_id, user_message_id,
-                ) is None:
-                    raise InvalidTransition("the numbered choice no longer answers the current question")
-                candidate = next((item for item in getattr(row, f"{role}_candidates")
-                                  if item.get("ordinal") == option_number), None)
-                if candidate is None:
-                    raise InvalidTransition("that option number is not in the current list")
-                stale_nearby = await repo.select_candidate(
-                    row, role, uuid.UUID(candidate["candidate_id"]),
-                    expected_version=expected_version,
-                )
+                options = repo.current_replacement_options(row)
+                if options is not None and options["role"] == role:
+                    stale_nearby = await self._select_replacement_from_chat(
+                        session, repo, row, role, options, option_number, user_message_id,
+                    )
+                else:
+                    stale_nearby = await self._select_initial_point_from_chat(
+                        session, repo, row, role, option_number, user_message_id,
+                    )
                 if stale_nearby:
                     await AgentSteerRepository(self.session_factory).enqueue(
                         session, chat_session_id=chat_session_id,
@@ -345,6 +376,68 @@ class LocationService:
                         payload={"version": row.version},
                     )
                 return _outcome(row, role)
+
+    async def _select_initial_point_from_chat(
+        self, session: AsyncSession, repo: TripLocationRepository, row: TripLocations,
+        role: Role, option_number: int, user_message_id: uuid.UUID,
+    ) -> bool:
+        if (
+            getattr(row, f"{role}_status") != "AWAITING_SELECTION"
+            or getattr(row, f"{role}_last_presented_generation")
+            != getattr(row, f"{role}_search_generation")
+        ):
+            raise InvalidTransition("these choices were not presented or are no longer current")
+        question_id = getattr(row, f"{role}_last_presented_message_id")
+        if question_id is None or await _current_reply_to_question(
+            session, row.chat_session_id, question_id, user_message_id,
+        ) is None:
+            raise InvalidTransition("the numbered choice no longer answers the current question")
+        candidate = next((item for item in getattr(row, f"{role}_candidates")
+                          if item.get("ordinal") == option_number), None)
+        if candidate is None:
+            raise InvalidTransition("that option number is not in the current list")
+        return await repo.select_candidate(
+            row, role, uuid.UUID(candidate["candidate_id"]), expected_version=row.version,
+        )
+
+    async def _select_replacement_from_chat(
+        self, session: AsyncSession, repo: TripLocationRepository, row: TripLocations,
+        role: Role, options: dict[str, Any], option_number: int, user_message_id: uuid.UUID,
+    ) -> bool:
+        question_id = options.get("question_id")
+        reply = await _current_reply_to_question(
+            session, row.chat_session_id, uuid.UUID(question_id), user_message_id,
+        ) if question_id else None
+        text = " ".join(reply.content.casefold().split()) if reply else ""
+        match = NUMBERED_REPLACEMENT_REPLY.fullmatch(text)
+        if match is None:
+            raise InvalidTransition(
+                "a current, explicit replacement number is required; "
+                "ask to see the alternatives again before choosing"
+            )
+        stated_role = match["role"]
+        if stated_role is not None and (
+            ("pickup" if stated_role.startswith("pick") else "dropoff") != role
+        ):
+            raise InvalidTransition(
+                "the replacement point must match the rider's reply; "
+                "ask to see the alternatives again before choosing"
+            )
+        value = match["number"]
+        reply_number = int(value) if value.isdigit() else OPTION_WORDS.index(value) + 1
+        if reply_number != option_number:
+            raise InvalidTransition(
+                "the replacement number must match the rider's reply; "
+                "ask to see the alternatives again before choosing"
+            )
+        candidate = next((item for item in options["candidates"]
+                          if item["ordinal"] == option_number), None)
+        if candidate is None:
+            raise InvalidTransition(
+                "that choice is outside the replacement list; "
+                "ask to see the alternatives again before choosing"
+            )
+        return await repo.apply_replacement(row, role, candidate)
 
     async def confirm_from_chat(
         self, chat_session_id: uuid.UUID, user_id: str,
@@ -381,6 +474,8 @@ class LocationService:
         stated_locality: str | None = None,
         kind: PlaceKind | None = None,
         expected_version: int | None = None,
+        preserve_selected: bool = False,
+        resume_replacement_id: str | None = None,
     ) -> LocationOutcome:
         role = _role(role)
         query = _text(query, name="query", maximum=MAX_QUERY_CHARS)
@@ -391,6 +486,7 @@ class LocationService:
         if kind is not None and kind not in {"restaurant", "shop"}:
             raise ValueError("unsupported place kind")
         is_street_address = bool(ADDRESS_QUERY.match(query))
+        is_street_only = bool(INCOMPLETE_STREET_QUERY.fullmatch(query))
         if is_street_address:
             kind = None
         elif kind is not None and stated_locality is None and "," in query:
@@ -404,37 +500,71 @@ class LocationService:
             _coords(lat, lng)
 
         can_search_nearby = stated_locality is None and not is_street_address and (
-            kind is not None or ("," not in query and not INCOMPLETE_STREET_QUERY.fullmatch(query))
+            kind is not None or ("," not in query and not is_street_only)
         )
+        replacement_id = None
+        selected_center = None
         async with self.session_factory() as session:
             async with session.begin():
                 repo = TripLocationRepository(session)
                 row = await repo.create_for_session(chat_session_id, user_id)
                 if expected_version is not None:
                     repo.require_version(row, expected_version)
+                if resume_replacement_id is not None:
+                    replacement = repo.current_replacement_options(row)
+                    if replacement is None or replacement["search_id"] != resume_replacement_id:
+                        raise InvalidTransition("this replacement search is no longer current")
                 pickup_center = _selected_pickup_center(row) if role == "dropoff" else None
+                if preserve_selected and getattr(row, f"{role}_status") == "SELECTED":
+                    if is_street_only:
+                        kind = None
+                        can_search_nearby = False
+                    selected_center = (getattr(row, f"{role}_lat"), getattr(row, f"{role}_lng"))
+                    replacement_id = repo.begin_replacement_search(
+                        row, role, query, kind=kind, stated_locality=stated_locality,
+                    )
                 if coordinate_match and (role == "pickup" or pickup_center is not None):
+                    if replacement_id is not None:
+                        candidate = {
+                            "candidate_id": str(uuid.uuid4()), "ordinal": 1,
+                            "label": f"Pin at {lat:.6f}, {lng:.6f}",
+                            "lat": lat, "lng": lng, "source": "typed_coordinates",
+                        }
+                        candidates = [candidate] if (lat, lng) != selected_center else []
+                        return self._finish_replacement(
+                            repo, row, role, replacement_id, candidates,
+                            error_code=None if candidates else "NO_MATCH",
+                        )
                     await repo.set_point(
                         row, role, lat, lng, source="typed_coordinates",
                         expected_version=row.version,
                     )
                     return _outcome(row, role)
-                nearby_anchor = pickup_center if can_search_nearby else None
+                nearby_anchor = (selected_center or pickup_center) if can_search_nearby else None
                 nearby_radius_m = getattr(
                     getattr(self.provider, "settings", None),
                     "nearby_radius_m", DEFAULT_NEARBY_RADIUS_M,
                 )
-                generation = await repo.begin_search(
-                    row, role, query, kind=kind, stated_locality=stated_locality,
-                    search_anchor=nearby_anchor,
-                    search_radius_m=nearby_radius_m if nearby_anchor else None,
-                    expected_version=expected_version,
-                )
+                if replacement_id is None:
+                    generation = await repo.begin_search(
+                        row, role, query, kind=kind, stated_locality=stated_locality,
+                        search_anchor=nearby_anchor,
+                        search_radius_m=nearby_radius_m if nearby_anchor else None,
+                        expected_version=expected_version,
+                    )
+                else:
+                    generation = getattr(row, f"{role}_search_generation") + 1
+                detail = None
                 if role == "dropoff" and pickup_center is None:
-                    repo.need_detail(row, role, generation, "pickup_required")
-                    return _outcome(row, role)
-                if stated_locality is None and nearby_anchor is None and not is_street_address:
-                    repo.need_detail(row, role, generation, "locality_or_pickup")
+                    detail = "pickup_required"
+                elif stated_locality is None and nearby_anchor is None and not is_street_address:
+                    detail = "locality_or_pickup"
+                if detail is not None:
+                    if replacement_id is not None:
+                        return self._finish_replacement(
+                            repo, row, role, replacement_id, [], needed_detail=detail,
+                        )
+                    repo.need_detail(row, role, generation, detail)
                     return _outcome(row, role)
 
         city: GeoapifyCity | None = None
@@ -463,13 +593,15 @@ class LocationService:
                     return await self._save_detail(
                         chat_session_id, user_id, role, generation, detail,
                         tuple(city.label for city in cities),
+                        replacement_id=replacement_id,
                     )
                 city = cities[0]
 
             if kind is not None:
                 places = await self.provider.search_places(
                     query, kind, city_place_id=city.place_id if city else None,
-                    center=pickup_center,
+                    center=nearby_anchor if replacement_id is not None else pickup_center,
+                    **({"radius_m": nearby_radius_m} if replacement_id and nearby_anchor else {}),
                 )
                 if not places and city is not None:
                     places = await self.provider.search_forward(
@@ -480,8 +612,13 @@ class LocationService:
                     query, center=nearby_anchor, radius_m=nearby_radius_m,
                 )
             else:
+                search_text = (
+                    f"{query}, {stated_locality}"
+                    if replacement_id is not None and is_street_only and city is not None
+                    else query
+                )
                 places = await self.provider.search_forward(
-                    query, city_place_id=city.place_id if city else None,
+                    search_text, city_place_id=city.place_id if city else None,
                 )
             eligible = _eligible(places, city)
             if nearby_anchor is not None and kind is None:
@@ -493,10 +630,15 @@ class LocationService:
                 if not eligible:
                     return await self._save_detail(
                         chat_session_id, user_id, role, generation, "unclear_venue",
+                        replacement_id=replacement_id,
                     )
             error_code = (
                 None if eligible else "LOW_PRECISION" if places else "NO_MATCH"
             )
+            if selected_center is not None:
+                eligible = [item for item in eligible if (item.lat, item.lng) != selected_center]
+                if not eligible and error_code is None:
+                    error_code = "NO_MATCH"
             candidates = [
                 _candidate(place, generation, ordinal)
                 for ordinal, place in enumerate(eligible[:10], start=1)
@@ -518,10 +660,38 @@ class LocationService:
             async with session.begin():
                 repo = TripLocationRepository(session)
                 row = await repo.get_owned(chat_session_id, user_id, for_update=True)
+                if replacement_id is not None:
+                    return self._finish_replacement(
+                        repo, row, role, replacement_id, candidates, error_code=error_code,
+                    )
                 saved = repo.save_candidates(
                     row, role, generation, candidates, error_code=error_code
                 )
                 return _outcome(row, role, stale=not saved)
+
+    @staticmethod
+    def _finish_replacement(
+        repo: TripLocationRepository, row: TripLocations, role: Role, search_id: str,
+        candidates: list[dict[str, Any]], *, needed_detail: str | None = None,
+        error_code: str | None = None, locality_options: tuple[str, ...] = (),
+    ) -> LocationOutcome:
+        options = repo.current_replacement_options(row)
+        if options is None or options["search_id"] != search_id:
+            return _outcome(row, role, stale=True)
+        needs_replacement_detail = needed_detail is not None and needed_detail != "pickup_required"
+        row.location_replacement_options = (
+            {**options, "candidates": candidates, "needed_detail": needed_detail}
+            if candidates or needs_replacement_detail else None
+        )
+        status = "AWAITING_SELECTION" if candidates else (
+            "NEEDS_DETAIL" if needed_detail else "LOOKUP_FAILED"
+        )
+        return replace(
+            _outcome(row, role), status=status, candidates=tuple(candidates),
+            needed_detail=needed_detail, error_code=error_code,
+            locality_options=locality_options, replacement_search_id=search_id,
+            replacement_detail_query=options["query"] if needs_replacement_detail else None,
+        )
 
     async def _save_detail(
         self,
@@ -531,11 +701,17 @@ class LocationService:
         generation: int,
         detail: str,
         options: tuple[str, ...] = (),
+        *, replacement_id: str | None = None,
     ) -> LocationOutcome:
         async with self.session_factory() as session:
             async with session.begin():
                 repo = TripLocationRepository(session)
                 row = await repo.get_owned(chat_session_id, user_id, for_update=True)
+                if replacement_id is not None:
+                    return self._finish_replacement(
+                        repo, row, role, replacement_id, [], needed_detail=detail,
+                        locality_options=options,
+                    )
                 saved = repo.need_detail(row, role, generation, detail)
                 return _outcome(
                     row, role, locality_options=options if saved else (),
@@ -550,17 +726,37 @@ class LocationService:
         answer: str,
         *,
         expected_version: int | None = None,
+        user_message_id: uuid.UUID | None = None,
     ) -> LocationOutcome:
         role = _role(role)
         answer = _text(answer, name="detail answer", maximum=MAX_LOCALITY_CHARS)
         async with self.session_factory() as session:
             repo = TripLocationRepository(session)
             row = await repo.get_owned(chat_session_id, user_id)
-            if row.status == "CONFIRMED" or getattr(row, f"{role}_status") != "NEEDS_DETAIL":
+            if expected_version is not None:
+                repo.require_version(row, expected_version)
+            replacement = repo.current_replacement_options(row)
+            replacement_id = None
+            replacement_detail = None
+            if replacement and replacement["role"] == role and replacement.get("needed_detail"):
+                question_id = replacement.get("question_id")
+                reply = await _current_reply_to_question(
+                    session, chat_session_id, uuid.UUID(question_id), user_message_id,
+                ) if question_id and user_message_id is not None else None
+                if reply is None or reply.content.strip().casefold() != answer.casefold():
+                    raise InvalidTransition("the city must come from the rider's reply to the replacement question")
+                query = replacement["query"]
+                kind = replacement["kind"]
+                old_locality = replacement["stated_locality"]
+                replacement_id = replacement["search_id"]
+                replacement_detail = replacement["needed_detail"]
+                answer = reply.content.strip()
+            elif row.status == "CONFIRMED" or getattr(row, f"{role}_status") != "NEEDS_DETAIL":
                 raise InvalidTransition("there is no saved detail question for this point")
-            query = getattr(row, f"{role}_query")
-            kind = getattr(row, f"{role}_kind")
-            old_locality = getattr(row, f"{role}_stated_locality")
+            else:
+                query = getattr(row, f"{role}_query")
+                kind = getattr(row, f"{role}_kind")
+                old_locality = getattr(row, f"{role}_stated_locality")
             version = row.version
             pickup_required = role == "dropoff" and _selected_pickup_center(row) is None
         if pickup_required:
@@ -578,7 +774,8 @@ class LocationService:
         else:
             locality = (
                 f"{old_locality}, {answer}"
-                if old_locality and answer.casefold() not in old_locality.casefold()
+                if replacement_detail in {None, "ambiguous_locality"}
+                and old_locality and answer.casefold() not in old_locality.casefold()
                 and old_locality.casefold() not in answer.casefold()
                 else answer
             )
@@ -586,6 +783,8 @@ class LocationService:
             chat_session_id, user_id, role, query,
             stated_locality=locality, kind=kind,
             expected_version=expected_version if expected_version is not None else version,
+            preserve_selected=replacement_id is not None,
+            resume_replacement_id=replacement_id,
         )
 
     async def select_candidate(

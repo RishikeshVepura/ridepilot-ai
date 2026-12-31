@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, func, text
+from sqlalchemy import DateTime, FetchedValue, Float, ForeignKey, Integer, String, Text, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -17,6 +17,7 @@ class TripLocations(Base):
     """One mutable pickup/drop-off pair per chat session."""
 
     __tablename__ = "trip_locations"
+    __mapper_args__ = {"eager_defaults": True}
 
     chat_session_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -96,12 +97,20 @@ class TripLocations(Base):
     confirmed_version: Mapped[int | None] = mapped_column(Integer)
     confirmed_pickup_dropoff: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     quote_session_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    location_replacement_options: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True)
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(),
+        DateTime(timezone=True), server_default=func.now(),
+        # Replacement snapshots can change without advancing the trip version.
+        onupdate=func.greatest(
+            func.clock_timestamp(), text("trip_locations.updated_at + interval '1 microsecond'"),
+        ),
+        server_onupdate=FetchedValue(),
         nullable=False,
     )
 

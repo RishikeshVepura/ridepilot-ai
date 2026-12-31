@@ -21,6 +21,13 @@ class SelectCandidate(_Action):
     candidate_id: uuid.UUID
 
 
+class SelectReplacementCandidate(_Action):
+    type: Literal["select_replacement_candidate"]
+    role: Role
+    search_id: uuid.UUID
+    candidate_id: uuid.UUID
+
+
 class PinAction(_Action):
     type: Literal["place_pin", "move_pin"]
     role: Role
@@ -60,7 +67,8 @@ class ConfirmPoints(_Action):
 
 
 TripLocationActionBody = Annotated[
-    SelectCandidate | PinAction | SubmitGPS | GPSFailed | ChangePoint | ConfirmPoints,
+    SelectCandidate | SelectReplacementCandidate | PinAction | SubmitGPS | GPSFailed
+    | ChangePoint | ConfirmPoints,
     Field(discriminator="type"),
 ]
 

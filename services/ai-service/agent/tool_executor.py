@@ -22,7 +22,8 @@ from repositories.trip_location_repository import StateMissing, TripLocationRepo
 from services.location_service import LocationService
 from tools.context import RideTurnContext
 from tools.location import (
-    LOCATION_TOOL_NAMES, compact_search_location_result, run_location_tool,
+    LOCATION_TOOL_NAMES, compact_search_location_result, required_trip_confirmation,
+    run_location_tool,
 )
 from tools.quote import create_quote_session
 from tools.registry import execute_tool, validate_tool_call
@@ -54,6 +55,8 @@ class ToolExecutor:
         self.publisher = publisher
         self.location_service = location_service
         self.location_version = ride_turn_context.location_version
+        self.replacement_search_id_for_question: str | None = None
+        self._replacement_options: dict[str, Any] | None = None
         self._attempt_callback: Callable[..., Awaitable[None]] | None = None
 
     def set_attempt_callback(
@@ -289,13 +292,31 @@ class ToolExecutor:
             name, arguments, self.ride_turn_context,
             self.location_service, expected_version=self.location_version,
         )
+        required_input = None
         if result.get("success") and snapshot is not None:
             previous_version = self.location_version
             self.location_version = snapshot["version"]
             if self.location_version != previous_version:
+                self._replacement_options = None
                 self.ride_turn_context = replace(
                     self.ride_turn_context, quote_session_id=None,
                 )
+            if name in {"search_location", "provide_location_detail"}:
+                data = result["data"]
+                self._replacement_options = (
+                    data if data.get("replacement_search_id") and data.get("options") else None
+                )
+                if data.get("next_step") == "await_replacement_city":
+                    self.replacement_search_id_for_question = data["replacement_search_id"]
+                    data["question"] = data["next_question"]
+                    return ToolExecution(
+                        result, awaiting_input=True,
+                        input_purpose="location_detail", input_role=data["role"],
+                    )
+            if name == "select_location_candidate":
+                required_input = required_trip_confirmation(snapshot)
+                if required_input is not None:
+                    result["data"]["next_action"] = required_input.as_next_action()
             try:
                 await self.publisher.push_trip_locations(
                     self.ride_turn_context.user_id,
@@ -303,7 +324,7 @@ class ToolExecutor:
                 )
             except Exception:
                 logger.exception("pickup/drop-off event publish failed")
-        return ToolExecution(result)
+        return ToolExecution(result, required_human_input=required_input)
 
     async def _observe_location_tool(
         self, name: str, arguments: dict[str, Any]
@@ -357,7 +378,7 @@ class ToolExecutor:
                 )
         if failure is not None:
             raise failure
-        if name == "search_location":
+        if name == "search_location" or execution.result.get("data", {}).get("replacement_search_id"):
             return replace(execution, result=compact_search_location_result(execution.result))
         return execution
 
@@ -380,6 +401,19 @@ class ToolExecutor:
             )
         if name == "request_human_input":
             question = validated_arguments["question"].strip()
+            options = self._replacement_options
+            if (
+                options is not None
+                and validated_arguments.get("purpose") == "candidate_selection"
+                and validated_arguments.get("role") == options["role"]
+            ):
+                self.replacement_search_id_for_question = options["replacement_search_id"]
+                label = "pickup" if options["role"] == "pickup" else "drop-off"
+                choices = "\n".join(f"{item['number']}. {item['label']}" for item in options["options"])
+                question = (
+                    f"Your current {label} is still selected.\n{choices}\n"
+                    "Which option would you like to switch to?"
+                )
             with get_client().start_as_current_observation(
                 as_type="tool",
                 name=name,

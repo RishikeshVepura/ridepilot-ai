@@ -4,12 +4,13 @@ import { useEffect, useRef, useState } from "react";
 import L from "leaflet";
 import { MapContainer, Marker, Polyline, Popup, TileLayer, useMapEvents } from "react-leaflet";
 import "leaflet/dist/leaflet.css";
+import { locationCandidateGroups } from "@/lib/locationCandidates";
 import type { LocationAction, LocationCandidate, PointRole, TripLocations } from "@/lib/types";
 
 const roles = ["pickup", "dropoff"] as const;
 const world: [number, number] = [20, 0];
 
-function icon(text: string, role: PointRole, selected: boolean, focused = false) {
+function icon(text: string, role: PointRole, selected: boolean, focused = false, replacement = false) {
   const badge = document.createElement("span");
   badge.className = "location-map-pin__badge";
   const label = document.createElement("span");
@@ -18,7 +19,7 @@ function icon(text: string, role: PointRole, selected: boolean, focused = false)
   badge.append(label);
   return L.divIcon({
     html: badge,
-    className: `location-map-pin location-map-pin--${role}${selected ? " location-map-pin--selected" : ""}${focused ? " location-map-pin--focused" : ""}`,
+    className: `location-map-pin location-map-pin--${role}${selected ? " location-map-pin--selected" : ""}${focused ? " location-map-pin--focused" : ""}${replacement ? " location-map-pin--replacement" : ""}`,
     // The badge's tip sits at the horizontal center, 2 px above the bottom.
     iconSize: [30, 30], iconAnchor: [15, 28], popupAnchor: [0, -24],
   });
@@ -26,9 +27,10 @@ function icon(text: string, role: PointRole, selected: boolean, focused = false)
 
 type Position = [number, number];
 
-function MapControls({ positions, fitKey, focused, placing, busy, onPlace }: {
+function MapControls({ positions, fitKey, replacementSearchId, focused, placing, busy, onPlace }: {
   positions: Position[];
   fitKey: string;
+  replacementSearchId?: string;
   focused: LocationCandidate | null;
   placing: PointRole | null;
   busy: boolean;
@@ -38,6 +40,7 @@ function MapControls({ positions, fitKey, focused, placing, busy, onPlace }: {
     click: event => { if (placing && !busy) onPlace(event.latlng.lat, event.latlng.wrap().lng); },
   });
   const fit = useRef("");
+  const preview = useRef<string>();
   const moved = useRef(false);
   const controls = useRef<HTMLDivElement>(null);
   const [hasViewport, setHasViewport] = useState(false);
@@ -57,15 +60,21 @@ function MapControls({ positions, fitKey, focused, placing, busy, onPlace }: {
   }, [map]);
   useEffect(() => {
     if (!hasViewport || !positions.length || fit.current === fitKey) return;
-    if (!fit.current || !moved.current) map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 });
+    const newPreview = replacementSearchId && preview.current !== replacementSearchId;
+    if (!fit.current || !moved.current || newPreview) {
+      map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 });
+    }
+    preview.current = replacementSearchId;
     fit.current = fitKey;
-  }, [fitKey, hasViewport, map, positions]);
+  }, [fitKey, hasViewport, map, positions, replacementSearchId]);
   useEffect(() => {
     if (hasViewport && focused) map.setView([focused.lat, focused.lng], Math.max(14, map.getZoom()));
   }, [focused, hasViewport, map]);
   return <div ref={controls} className="location-map-tools">
-    {positions.length > 0 && <button type="button" onClick={() =>
-      map.fitBounds(positions, { padding: [35, 35], maxZoom: 15 })}>Fit all pins</button>}
+    {positions.length > 0 && <button type="button" onClick={() => {
+      map.invalidateSize({ pan: false });
+      map.fitBounds(positions, { padding: [35, 35], maxZoom: 15, animate: false });
+    }}>Fit all pins</button>}
     {placing && <button type="button" disabled={busy} onClick={() => {
       const center = map.getCenter().wrap();
       onPlace(center.lat, center.lng);
@@ -89,8 +98,8 @@ export default function TripLocationMap({ draft, focused, placing, busy, onActio
     draft?.confirmed_version != null && !pendingPositions.pickup && !pendingPositions.dropoff
       ? draft.confirmed_pickup_dropoff
       : null;
-  const candidates = roles.flatMap(role => draft?.[role].status === "AWAITING_SELECTION"
-    ? draft[role].candidates.map(candidate => ({ role, candidate })) : []);
+  const candidates = locationCandidateGroups(draft).flatMap(({ role, candidates, replacementSearchId }) =>
+    candidates.map(candidate => ({ role, candidate, replacement: !!replacementSearchId })));
   const points = roles.flatMap(role => {
     const point = draft?.[role];
     if (point?.status !== "SELECTED" || point.lat === null || point.lng === null) return [];
@@ -114,7 +123,8 @@ export default function TripLocationMap({ draft, focused, placing, busy, onActio
         pathOptions={{ color: "#5b8cff", weight: 3, dashArray: "6 8" }}
         interactive={false}
       />}
-      <MapControls positions={positions} fitKey={fitKey} focused={focused} placing={placing} busy={busy}
+      <MapControls positions={positions} fitKey={fitKey} replacementSearchId={draft?.replacement_options?.search_id}
+        focused={focused} placing={placing} busy={busy}
         onPlace={(lat, lng) => {
           if (!placing) return;
           setPendingPositions(prev => ({ ...prev, [placing]: [lat, lng] }));
@@ -133,9 +143,10 @@ export default function TripLocationMap({ draft, focused, placing, busy, onActio
             void onAction({ type: "move_pin", role: point.role, lat: pos.lat, lng: pos.lng });
           },
         }}><Popup>{point.label}</Popup></Marker>)}
-      {candidates.map(({ candidate, role }) => <Marker key={candidate.candidate_id}
-        position={[candidate.lat, candidate.lng]} title={candidate.label}
-        icon={icon(String(candidate.ordinal), role, false, focused?.candidate_id === candidate.candidate_id)}
+      {candidates.map(({ candidate, role, replacement }) => <Marker key={candidate.candidate_id}
+        position={[candidate.lat, candidate.lng]}
+        title={replacement ? `Proposed ${role === "pickup" ? "pickup" : "drop-off"}: ${candidate.label}` : candidate.label}
+        icon={icon(String(candidate.ordinal), role, false, focused?.candidate_id === candidate.candidate_id, replacement)}
         eventHandlers={{ click: () => onFocus(candidate) }}><Popup>{candidate.label}</Popup></Marker>)}
     </MapContainer>
   );

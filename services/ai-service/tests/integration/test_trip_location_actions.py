@@ -23,7 +23,8 @@ from agent.tool_executor import ToolExecutor
 from infra.event_bus import EventBus
 from infra.stream_publisher import StreamPublisher
 from models.chat_models import ChatSession
-from repositories.trip_location_repository import StaleVersion
+from models.trip_location_models import TripLocations
+from repositories.trip_location_repository import StaleReplacement, StaleVersion
 from schemas.trip_location_schemas import TripLocationActionRequest
 from services.location_service import LocationService
 from services.trip_location_action_service import TripLocationActionService
@@ -228,6 +229,69 @@ class LocationActionTests(unittest.IsolatedAsyncioTestCase):
         duplicate = await self._action(outcome.version, body, action_id=selection_id)
         self.assertFalse(duplicate.created)
         self.assertEqual(duplicate.action["turn_id"], selected.action["turn_id"])
+
+    async def test_replacement_card_preserves_quotes_until_chosen_and_rejects_old_lists(self):
+        pickup = await self._action(0, {
+            "type": "place_pin", "role": "pickup", "lat": 33.4, "lng": -111.9,
+        })
+        dropoff = await self._action(pickup.snapshot["version"], {
+            "type": "place_pin", "role": "dropoff", "lat": 33.5, "lng": -112.0,
+        })
+        confirmed = await self._action(dropoff.snapshot["version"], {
+            "type": "confirm_pickup_dropoff",
+        })
+        version = confirmed.snapshot["version"]
+        quote_id = uuid.uuid4()
+        async with self.sessions() as session, session.begin():
+            chat = await session.get(ChatSession, self.chat_id)
+            trip = await session.get(TripLocations, self.chat_id)
+            chat.quote_session_id = trip.quote_session_id = quote_id
+
+        for query in ("33.41, -111.91", "33.42, -111.92"):
+            proposal = await self.locations.search_point(
+                self.chat_id, "rider", "pickup", query,
+                expected_version=version, preserve_selected=True,
+            )
+            body = {
+                "type": "select_replacement_candidate", "role": "pickup",
+                "search_id": proposal.replacement_search_id,
+                "candidate_id": proposal.candidates[0]["candidate_id"],
+            }
+            self.assertIsNone((await self.locations.get_snapshot(
+                self.chat_id, "rider"))["replacement_options"])
+            with self.assertRaises(StaleReplacement):
+                await self._action(version, body)
+            message = await self.locations.save_agent_question(
+                self.chat_id, "rider", "Which replacement?", purpose="candidate_selection",
+                role="pickup", expected_version=version,
+                replacement_search_id=proposal.replacement_search_id,
+            )
+            preview = await self.locations.get_snapshot(self.chat_id, "rider")
+            self.assertEqual(preview["version"], version)
+            self.assertEqual(preview["confirmed_version"], version)
+            self.assertEqual(preview["pickup"]["lat"], 33.4)
+            self.assertEqual(preview["replacement_options"]["message_id"], str(message))
+            self.assertEqual(len(preview["replacement_options"]["candidates"]), 1)
+            async with self.sessions() as session:
+                self.assertEqual((await session.get(TripLocations, self.chat_id)).quote_session_id, quote_id)
+            if query == "33.41, -111.91":
+                old_body = body
+
+        with self.assertRaises(StaleReplacement):
+            await self._action(version, old_body)
+        action_id = uuid.uuid4()
+        chosen = await self._action(version, body, action_id=action_id)
+        self.assertEqual(chosen.snapshot["pickup"]["lat"], 33.42)
+        self.assertEqual(chosen.snapshot["dropoff"]["lat"], 33.5)
+        self.assertEqual(chosen.snapshot["status"], "AWAITING_CONFIRMATION")
+        self.assertEqual(chosen.snapshot["version"], version + 1)
+        self.assertIsNone(chosen.snapshot["replacement_options"])
+        async with self.sessions() as session:
+            self.assertIsNone((await session.get(ChatSession, self.chat_id)).quote_session_id)
+            self.assertIsNone((await session.get(TripLocations, self.chat_id)).quote_session_id)
+        duplicated = await self._action(version, body, action_id=action_id)
+        self.assertFalse(duplicated.created)
+        self.assertEqual(duplicated.action["turn_id"], chosen.action["turn_id"])
 
     async def test_pickup_candidate_selection_invalidates_anchored_dropoff(self):
         await self._action(0, {

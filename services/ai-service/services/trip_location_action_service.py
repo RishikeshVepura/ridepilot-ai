@@ -22,6 +22,7 @@ from schemas.trip_location_schemas import (
     GPSFailed,
     PinAction,
     SelectCandidate,
+    SelectReplacementCandidate,
     SubmitGPS,
     TripLocationActionRequest,
 )
@@ -85,11 +86,17 @@ class TripLocationActionService:
                     location_snapshot(row), action_status(saved), False,
                 )
             repo.require_version(row, request.expected_version)
-            if isinstance(action_body, SelectCandidate):
-                stale_nearby = await repo.select_candidate(
-                    row, action_body.role, action_body.candidate_id,
-                    expected_version=request.expected_version,
-                )
+            if isinstance(action_body, (SelectCandidate, SelectReplacementCandidate)):
+                if isinstance(action_body, SelectReplacementCandidate):
+                    stale_nearby = await repo.choose_replacement_candidate(
+                        row, action_body.role, action_body.search_id, action_body.candidate_id,
+                        expected_version=request.expected_version,
+                    )
+                else:
+                    stale_nearby = await repo.select_candidate(
+                        row, action_body.role, action_body.candidate_id,
+                        expected_version=request.expected_version,
+                    )
                 if stale_nearby:
                     steer_event_id = await self.steers.enqueue(
                         session, chat_session_id=chat_session_id,

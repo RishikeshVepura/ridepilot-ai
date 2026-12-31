@@ -18,7 +18,7 @@ from agent.steering import SteerHandlers, SteerTurn, TurnSteerInbox, keep_claims
 from agent.messages import build_messages
 from agent.ride_state import build_ride_state_block
 from agent.tool_executor import ToolExecutor
-from agent.types import TurnInput, TurnOutcome, TurnResult
+from agent.types import RequiredHumanInput, TurnInput, TurnOutcome, TurnResult
 from core.llm_config import load_llm_settings
 from core.obs import truncate
 from infra.stream_publisher import StreamPublisher
@@ -27,9 +27,10 @@ from models.chat_models import MessageRole
 from models.trip_location_models import TripLocations
 from repositories.chat_repository import ChatRepository
 from repositories.agent_steer_repository import AgentSteerRepository
-from repositories.trip_location_repository import InvalidTransition, StaleVersion
+from repositories.trip_location_repository import InvalidTransition, StaleVersion, TripLocationRepository
 from schemas.chat_schemas import ChatMessageRequest, ConversationContext
 from tools.context import RideTurnContext
+from tools.location import required_trip_confirmation
 from tools.registry import TOOL_SCHEMAS
 from services.location_service import LocationService
 from services.trip_location_action_service import TripLocationActionService
@@ -50,6 +51,7 @@ class PreparedChatTurn:
     backend_event: str | None = None
     is_action_turn: bool = False
     turn_id: uuid.UUID | None = None
+    required_human_input: RequiredHumanInput | None = None
 
 
 class ChatService:
@@ -124,6 +126,7 @@ class ChatService:
     async def prepare_action_turn(
         self, chat_session_id: uuid.UUID, user_id: str,
         backend_event: str | None, turn_id: uuid.UUID,
+        *, required_human_input: RequiredHumanInput | None = None,
     ) -> PreparedChatTurn:
         """Load current history without inserting a synthetic rider message."""
         async with self.session_factory() as db:
@@ -146,6 +149,7 @@ class ChatService:
             ),
             is_action_turn=True,
             turn_id=turn_id,
+            required_human_input=required_human_input,
         )
 
     def _track_action_task(self, task: asyncio.Task[None]) -> None:
@@ -156,7 +160,7 @@ class ChatService:
     def _action_event(action: dict[str, Any], snapshot: dict[str, Any]) -> str | None:
         action_type = action["type"]
         payload = action.get("request_payload") or {}
-        if action_type == "select_candidate":
+        if action_type in {"select_candidate", "select_replacement_candidate"}:
             role = payload.get("role")
             point = snapshot.get(role, {}) if role in {"pickup", "dropoff"} else {}
             return (
@@ -187,9 +191,15 @@ class ChatService:
         try:
             snapshot = await self.location_service.get_snapshot(chat_session_id, user_id)
             backend_event = self._action_event(action, snapshot)
+            required_input = None
+            if action["type"] in {"select_candidate", "select_replacement_candidate"}:
+                if snapshot["version"] != action["result_version"]:
+                    raise StaleVersion(snapshot["version"])
+                required_input = required_trip_confirmation(snapshot)
             queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
             task = asyncio.create_task(self._run_location_action_turn(
                 chat_session_id, user_id, action_id, turn_id, backend_event, queue,
+                required_human_input=required_input,
             ))
             self._track_action_task(task)
             return queue
@@ -204,6 +214,7 @@ class ChatService:
         self, chat_session_id: uuid.UUID, user_id: str, action_id: uuid.UUID,
         turn_id: uuid.UUID, backend_event: str | None,
         queue: asyncio.Queue[dict[str, Any]],
+        *, required_human_input: RequiredHumanInput | None = None,
     ) -> None:
         tool_started = False
         finished = False
@@ -228,6 +239,7 @@ class ChatService:
         try:
             prepared = await self.prepare_action_turn(
                 chat_session_id, user_id, backend_event, turn_id,
+                required_human_input=required_human_input,
             )
             async for item in self.stream_reply(prepared, on_finished=on_finished):
                 event = item if isinstance(item, dict) else {
@@ -312,6 +324,10 @@ class ChatService:
                     and draft.version == location_snapshot["version"]
                     and draft.status == "CONFIRMED" else None
                 )
+                replacement = (
+                    TripLocationRepository.current_replacement_options(draft)
+                    if draft is not None and draft.version == location_snapshot["version"] else None
+                )
             ride_turn_context = replace(
                 turn.ride_turn_context,
                 location_version=location_snapshot["version"],
@@ -320,6 +336,15 @@ class ChatService:
             ride_state = await build_ride_state_block(
                 ride_turn_context, location_snapshot
             )
+            if replacement and replacement.get("needed_detail") and turn.context.messages:
+                last_message = turn.context.messages[-1]
+                if (last_message.role == MessageRole.ASSISTANT.value
+                        and replacement.get("question_id") == str(last_message.id)):
+                    ride_state += (
+                        f"\n- A replacement {replacement['role']} search is waiting for the rider's city. "
+                        "If this message answers that question, call provide_location_detail with "
+                        "the answer exactly as written. The original street or place is saved."
+                    )
             messages = build_messages(
                 turn.context, turn.user_message, ride_state,
                 backend_event=turn.backend_event,
@@ -385,7 +410,9 @@ class ChatService:
                         trace_name="ridepilot.ai-turn",
                         tags=["ridepilot", loop.settings.provider],
                     ):
-                        task = asyncio.create_task(loop.run(TurnInput(messages)))
+                        task = asyncio.create_task(loop.run(TurnInput(
+                            messages, required_human_input=turn.required_human_input,
+                        )))
                         try:
                             while True:
                                 if task.done() and activity_queue.empty():
@@ -441,8 +468,21 @@ class ChatService:
                                 turn.chat_session_id, ride_turn_context.user_id,
                                 result.reply, purpose=result.input_purpose,
                                 role=result.input_role,
-                                expected_version=executor.location_version,
+                                expected_version=(
+                                    result.question_location_version
+                                    if result.question_location_version is not None
+                                    else executor.location_version
+                                ),
+                                replacement_search_id=executor.replacement_search_id_for_question,
                             )
+                            if (result.input_purpose == "candidate_selection"
+                                    and executor.replacement_search_id_for_question is not None):
+                                snapshot = await self.location_service.get_snapshot(
+                                    turn.chat_session_id, ride_turn_context.user_id,
+                                )
+                                await self.publisher.push_trip_locations(
+                                    ride_turn_context.user_id, turn.chat_session_id, snapshot,
+                                )
                         except (StaleVersion, InvalidTransition) as exc:
                             logger.warning("Location question could not be saved: %s", truncate({
                                 "chat_session_id": str(turn.chat_session_id),

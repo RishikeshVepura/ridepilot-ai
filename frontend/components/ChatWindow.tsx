@@ -27,6 +27,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { approvalUrl } from "@/lib/config";
+import { locationCandidateGroups } from "@/lib/locationCandidates";
 import type { ApprovalRequestEvent, LocationCandidate, ServerEvent } from "@/lib/types";
 import { useChat } from "@/hooks/useChat";
 import { useTripLocations } from "@/hooks/useTripLocations";
@@ -83,18 +84,19 @@ export function ChatWindow() {
     if (event.type === "trip_locations") locations.applySnapshot(event.trip_locations);
     if (event.type === "done") void locations.refresh().catch(() => undefined);
   };
-  const candidateGroups = (["pickup", "dropoff"] as const).flatMap(role => {
-    const point = locations.draft?.[role];
-    return point?.status === "AWAITING_SELECTION" && point.candidates.length ? [{ role, point }] : [];
-  });
-  const choiceCards = candidateGroups.map(({ role, point }) => ({
-    messageId: point.last_presented_message_id,
-    content: <LocationCandidateCards key={role} role={role} candidates={point.candidates}
+  const candidateGroups = locationCandidateGroups(locations.draft);
+  const choiceCards = candidateGroups.map(({ role, messageId, candidates, replacementSearchId }) => ({
+    messageId,
+    content: <LocationCandidateCards key={replacementSearchId ?? role} role={role}
+      candidates={candidates} replacement={!!replacementSearchId}
       focused={focused?.candidate_id ?? null} busy={locations.busy || isStreaming}
       onFocus={candidate => { setFocused(candidate); setLocationOpen(true); }}
-      onChoose={candidate => void locations.submit({ type: "select_candidate", role, candidate_id: candidate.candidate_id })} />,
+      onChoose={candidate => void locations.submit(replacementSearchId
+        ? { type: "select_replacement_candidate", role, search_id: replacementSearchId,
+            candidate_id: candidate.candidate_id }
+        : { type: "select_candidate", role, candidate_id: candidate.candidate_id })} />,
   }));
-  const currentFocus = candidateGroups.some(({ point }) => point.candidates.some(candidate =>
+  const currentFocus = candidateGroups.some(({ candidates }) => candidates.some(candidate =>
     candidate.candidate_id === focused?.candidate_id)) ? focused : null;
 
 

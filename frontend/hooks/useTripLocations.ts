@@ -27,7 +27,10 @@ export function useTripLocations(
   const applySnapshot = useCallback((value: TripLocations) => {
     if (activeSession.current && activeSession.current !== value.chat_session_id) return;
     const current = latest.current;
-    if (current?.chat_session_id === value.chat_session_id && current.version > value.version) return;
+    if (current?.chat_session_id === value.chat_session_id && (
+      current.version > value.version ||
+      (current.version === value.version && current.updated_at > value.updated_at)
+    )) return;
     latest.current = value;
     setDraft(value);
   }, []);

@@ -10,7 +10,7 @@ from copy import deepcopy
 from typing import Any
 
 from agent.activity import tool_label
-from agent.types import ToolExecution, TurnInput, TurnOutcome, TurnResult
+from agent.types import RequiredHumanInput, ToolExecution, TurnInput, TurnOutcome, TurnResult
 from core.llm_config import (
     MAX_TOOL_CALLS_PER_ROUND,
     MAX_TOOL_RESULT_CHARS,
@@ -37,6 +37,15 @@ def _tool_content(result: dict[str, Any]) -> str:
             "summary": encoded[: MAX_TOOL_RESULT_CHARS - 100],
         }
     )
+
+
+def _matches_required_input(calls: list[dict[str, str]], required: RequiredHumanInput) -> bool:
+    if len(calls) != 1 or calls[0]["name"] != required.tool_name:
+        return False
+    try:
+        return json.loads(calls[0]["arguments"]) == required.arguments
+    except (ValueError, TypeError):
+        return False
 
 
 class AgentLoop:
@@ -103,15 +112,19 @@ class AgentLoop:
         return self.activity_sequence
 
     async def _model_reply(
-        self, messages: list[dict[str, Any]], *, allow_tools: bool, round_num: int
+        self, messages: list[dict[str, Any]], *, allow_tools: bool, round_num: int,
+        allowed_tool: str | None = None,
     ) -> tuple[str, list[dict[str, str]]]:
         """Buffer one provider response, including fragmented tool arguments."""
+        schemas = self.tool_schemas if allow_tools else []
+        if allowed_tool is not None:
+            schemas = [item for item in schemas if item.get("function", {}).get("name") == allowed_tool]
         stream = await self.create_stream(
             self.settings,
             messages,
             # Provider adapters may normalize schemas in place. Give each call
             # its own copy so validation keeps the original registry intact.
-            deepcopy(self.tool_schemas) if allow_tools else [],
+            deepcopy(schemas),
             observability_metadata={
                 "generation_name": "agent-decision",
                 "round": round_num,
@@ -165,14 +178,67 @@ class AgentLoop:
             return TurnResult(TOOL_ERROR_REPLY, TurnOutcome.MODEL_FAILED)
         return TurnResult(reply, TurnOutcome.TOOL_FAILED)
 
+    async def _request_required_input(
+        self, messages: list[dict[str, Any]], required: RequiredHumanInput, round_num: int,
+        *, try_model: bool,
+    ) -> TurnResult:
+        if self.execute_tool is None:
+            return TurnResult(TOOL_ERROR_REPLY, TurnOutcome.TOOL_FAILED)
+
+        if try_model:
+            decision_id = f"{self.turn_id}:{round_num}:decision"
+            await self._activity(
+                decision_id, "decision", None, "Choosing the next action", "in_progress",
+            )
+            try:
+                if self.before_model_call is not None:
+                    await self.before_model_call()
+                _, calls = await self._model_reply(
+                    [{
+                        "role": "system",
+                        "content": "Call this required tool with the exact arguments: "
+                        + json.dumps(required.as_next_action()),
+                    }, *messages],
+                    allow_tools=True, round_num=round_num, allowed_tool=required.tool_name,
+                )
+            except Exception:
+                logger.exception("model call for required input failed")
+                await self._activity(
+                    decision_id, "decision", None, "Choosing the next action", "failed",
+                )
+            else:
+                if not _matches_required_input(calls, required):
+                    logger.info("using backend fallback for required input")
+                await self._activity(
+                    decision_id, "decision", None, "Choosing the next action", "completed",
+                )
+
+        step_id = f"{self.turn_id}:{round_num}:required-input"
+        label = tool_label(required.tool_name)
+        await self._activity(step_id, "tool", required.tool_name, label, "in_progress")
+        execution = await self.execute_tool(required.tool_name, required.arguments)
+        if not execution.result.get("success") or not execution.awaiting_input:
+            await self._activity(step_id, "tool", required.tool_name, label, "failed")
+            return TurnResult(TOOL_ERROR_REPLY, TurnOutcome.TOOL_FAILED)
+        await self._activity(step_id, "tool", required.tool_name, label, "waiting_for_input")
+        return TurnResult(
+            required.question, TurnOutcome.AWAITING_INPUT,
+            input_purpose=required.purpose, question_location_version=required.location_version,
+        )
+
     async def run(self, turn: TurnInput) -> TurnResult:
         """Continue until a final answer, human input, failure, or safety limit."""
-        if not self.settings.enabled:
+        required_input = turn.required_human_input
+        if not self.settings.enabled and required_input is None:
             return TurnResult(MODEL_ERROR_REPLY, TurnOutcome.MODEL_FAILED)
 
         messages = [dict(message) for message in turn.messages]
         seen_actions: set[tuple[str, str]] = set()
         for round_num in range(1, MAX_TOOL_ROUNDS + 1):
+            if required_input is not None:
+                return await self._request_required_input(
+                    messages, required_input, round_num, try_model=self.settings.enabled,
+                )
             await self._apply_steer(messages)
             decision_id = f"{self.turn_id}:{round_num}:decision"
             await self._activity(
@@ -239,7 +305,8 @@ class AgentLoop:
                 label = tool_label(name)
                 if (
                     pending_steer is None and not failed and not awaiting_input
-                    and approval_event is None and self.take_steer is not None
+                    and approval_event is None and required_input is None
+                    and self.take_steer is not None
                 ):
                     pending_steer = await self.take_steer()
                 try:
@@ -256,7 +323,7 @@ class AgentLoop:
                         "error": "skipped because backend state changed",
                     }
                     status = "skipped"
-                elif failed or awaiting_input or approval_event is not None:
+                elif failed or awaiting_input or approval_event is not None or required_input is not None:
                     result = {"success": False, "tool": name, "error": "skipped"}
                     status = "skipped"
                 elif index >= MAX_TOOL_CALLS_PER_ROUND:
@@ -315,6 +382,8 @@ class AgentLoop:
                         input_purpose = execution.input_purpose
                         input_role = execution.input_role
                     failed = not result.get("success", False)
+                    if not failed:
+                        required_input = execution.required_human_input
                     status = (
                         "waiting_for_input" if awaiting_input else
                         "waiting_for_approval" if approval_event is not None else
@@ -365,6 +434,10 @@ class AgentLoop:
                     continue
                 return explanation
 
+        if required_input is not None:
+            return await self._request_required_input(
+                messages, required_input, MAX_TOOL_ROUNDS + 1, try_model=False,
+            )
         if await self._apply_steer(messages):
             return TurnResult("", TurnOutcome.STEER_DEFERRED)
         logger.warning("agent turn exhausted %s model rounds", MAX_TOOL_ROUNDS)

@@ -12,7 +12,7 @@ from api.chat_routes import SSE_HEADERS, format_sse
 from api.dependencies import get_chat_service
 from repositories.trip_location_repository import (
     ActionConflict, InvalidTransition, SessionMissing, SessionNotOwned,
-    StaleVersion,
+    StaleReplacement, StaleVersion,
 )
 from schemas.trip_location_schemas import (
     CreateChatSessionRequest, TripLocationActionRequest,
@@ -78,6 +78,10 @@ async def post_trip_location_action(
         raise await _current_conflict(
             service, chat_session_id, request.user_id, "STALE_DRAFT",
         ) from exc
+    except StaleReplacement as exc:
+        raise await _current_conflict(
+            service, chat_session_id, request.user_id, "STALE_REPLACEMENT",
+        ) from exc
     except ActionConflict as exc:
         raise await _current_conflict(
             service, chat_session_id, request.user_id, "ACTION_ID_CONFLICT",
@@ -90,7 +94,7 @@ async def post_trip_location_action(
             request.user_id, chat_session_id, applied.snapshot,
         )
         if (applied.steer_event_id is not None
-                and applied.action["type"] != "select_candidate"):
+                and applied.action["type"] not in {"select_candidate", "select_replacement_candidate"}):
             await service.deliver_location_steer(
                 chat_session_id, request.user_id, request.action_id,
                 applied.steer_event_id,

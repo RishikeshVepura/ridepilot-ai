@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 
 class TurnOutcome(str, Enum):
@@ -21,10 +21,28 @@ class TurnOutcome(str, Enum):
 
 
 @dataclass(frozen=True)
+class RequiredHumanInput:
+    """A backend-owned question the model may request but cannot replace."""
+
+    tool_name: ClassVar[str] = "request_human_input"
+    question: str
+    purpose: str
+    location_version: int
+
+    @property
+    def arguments(self) -> dict[str, str]:
+        return {"question": self.question, "purpose": self.purpose}
+
+    def as_next_action(self) -> dict[str, Any]:
+        return {"tool": self.tool_name, "arguments": self.arguments}
+
+
+@dataclass(frozen=True)
 class TurnInput:
     """Initial model messages prepared for one chat turn."""
 
     messages: list[dict[str, Any]]
+    required_human_input: RequiredHumanInput | None = None
 
 
 @dataclass(frozen=True)
@@ -36,6 +54,7 @@ class ToolExecution:
     approval_event: dict[str, Any] | None = None
     input_purpose: str | None = None
     input_role: str | None = None
+    required_human_input: RequiredHumanInput | None = None
 
 
 @dataclass(frozen=True)
@@ -47,3 +66,4 @@ class TurnResult:
     approval_event: dict[str, Any] | None = None
     input_purpose: str | None = None
     input_role: str | None = None
+    question_location_version: int | None = None

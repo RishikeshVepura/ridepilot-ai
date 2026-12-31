@@ -10,10 +10,11 @@ import asyncio
 import os
 import unittest
 import uuid
+from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
-from sqlalchemy import pool
+from sqlalchemy import pool, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -607,6 +608,294 @@ class LocationServiceTests(unittest.IsolatedAsyncioTestCase):
                 expected_version=result.version,
                 user_message_id=answer,
             )
+
+    async def test_chat_replacement_keeps_quotes_until_rider_picks_the_saved_option(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.45, -112.07,
+            source="manual_pin", expected_version=None,
+        )
+        dropoff = await self.service.set_pin(
+            self.chat_id, "rider", "dropoff", 33.5, -112.0,
+            source="manual_pin", expected_version=pickup.version,
+        )
+        confirmed = await self.service.confirm_pickup_dropoff(
+            self.chat_id, "rider", expected_version=dropoff.version,
+        )
+        quote_id = uuid.uuid4()
+        async with self.sessions() as session:
+            async with session.begin():
+                trip = await session.get(TripLocations, self.chat_id)
+                chat = await session.get(ChatSession, self.chat_id)
+                trip.quote_session_id = chat.quote_session_id = quote_id
+
+        self.provider.places = [
+            place("Current Coffee Shop", "Phoenix"),
+            replace(place("Oak Avenue Coffee Shop", "Phoenix"), lat=33.46),
+            replace(place("Central Avenue Coffee Shop", "Phoenix"), lat=33.47),
+        ]
+        executor = ToolExecutor(
+            RideTurnContext("rider", self.chat_id, quote_session_id=quote_id,
+                            location_version=confirmed.version),
+            None, AsyncMock(), self.service,
+        )
+        with patch("agent.tool_executor.get_client"):
+            search = await executor("search_location", {
+                "role": "pickup", "query": "Coffee Shop", "kind": "shop",
+            })
+            question = await executor("request_human_input", {
+                "question": "Which option?", "purpose": "candidate_selection", "role": "pickup",
+            })
+        self.assertEqual(search.result["data"]["options"], [
+            {"number": 1, "label": "Oak Avenue Coffee Shop"},
+            {"number": 2, "label": "Central Avenue Coffee Shop"},
+        ])
+        self.assertNotIn("replacement_search_id", search.result["data"])
+        self.assertEqual(self.provider.calls[-1][1]["center"], (33.45, -112.07))
+        self.assertEqual(executor.ride_turn_context.quote_session_id, quote_id)
+        current = await self._row()
+        self.assertEqual(current.version, confirmed.version)
+        self.assertEqual(current.pickup_lat, 33.45)
+        self.assertEqual(current.status, "CONFIRMED")
+        self.assertEqual(current.quote_session_id, quote_id)
+        self.assertEqual(current.confirmed_version, confirmed.version)
+        self.assertIn("2. Central Avenue Coffee Shop", question.result["data"]["question"])
+        await self.service.save_agent_question(
+            self.chat_id, "rider", question.result["data"]["question"],
+            purpose=question.input_purpose, role=question.input_role,
+            expected_version=executor.location_version,
+            replacement_search_id=executor.replacement_search_id_for_question,
+        )
+        message = await self._rider_message("I'll take option 2")
+        with self.assertRaisesRegex(InvalidTransition, "must match"):
+            await self.service.select_presented_number(
+                self.chat_id, "rider", "pickup", 1,
+                expected_version=confirmed.version, user_message_id=message,
+            )
+        updated = await self.service.select_presented_number(
+            self.chat_id, "rider", "pickup", 2,
+            expected_version=confirmed.version, user_message_id=message,
+        )
+        self.assertEqual(updated.version, confirmed.version + 1)
+        self.assertEqual(updated.trip_status, "AWAITING_CONFIRMATION")
+        current = await self._row()
+        self.assertEqual(current.pickup_lat, 33.47)
+        self.assertIsNone(current.location_replacement_options)
+        self.assertIsNone(current.confirmed_version)
+        self.assertIsNone(current.quote_session_id)
+        async with self.sessions() as session:
+            self.assertIsNone((await session.get(ChatSession, self.chat_id)).quote_session_id)
+            self.assertTrue(await session.scalar(
+                select(TripLocations.location_replacement_options.is_(None))
+                .where(TripLocations.chat_session_id == self.chat_id)
+            ))
+
+    async def test_replacement_street_address_resumes_with_the_riders_city(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.45, -112.07,
+            source="manual_pin", expected_version=None,
+        )
+        dropoff = await self.service.set_pin(
+            self.chat_id, "rider", "dropoff", 33.5, -112.0,
+            source="manual_pin", expected_version=pickup.version,
+        )
+        confirmed = await self.service.confirm_pickup_dropoff(
+            self.chat_id, "rider", expected_version=dropoff.version,
+        )
+        quote_id = uuid.uuid4()
+        async with self.sessions() as session:
+            async with session.begin():
+                trip = await session.get(TripLocations, self.chat_id)
+                chat = await session.get(ChatSession, self.chat_id)
+                trip.quote_session_id = chat.quote_session_id = quote_id
+
+        request = await self._rider_message("Change my pickup to 623 W 5th St")
+        context = RideTurnContext(
+            "rider", self.chat_id, quote_session_id=quote_id,
+            location_version=confirmed.version, user_message_id=request,
+        )
+        executor = ToolExecutor(context, None, AsyncMock(), self.service)
+        with patch("agent.tool_executor.get_client"):
+            search = await executor("search_location", {
+                "role": "pickup", "query": "623 W 5th St", "kind": "shop",
+            })
+        self.assertTrue(search.awaiting_input)
+        self.assertEqual(search.input_purpose, "location_detail")
+        self.assertIn("Which city should I search for 623 W 5th St?", search.result["data"]["question"])
+        pending = (await self._row()).location_replacement_options
+        self.assertEqual(pending["query"], "623 W 5th St")
+        self.assertIsNone(pending["kind"])
+        self.assertEqual(pending["needed_detail"], "locality_or_pickup")
+        self.assertEqual(pending["trip_version"], confirmed.version)
+        with self.assertRaisesRegex(InvalidTransition, "rider's reply"):
+            await self.service.provide_detail(
+                self.chat_id, "rider", "pickup", "Tempe",
+                expected_version=confirmed.version, user_message_id=request,
+            )
+        self.assertEqual(self.provider.calls, [])
+        await self.service.save_agent_question(
+            self.chat_id, "rider", search.result["data"]["question"],
+            purpose=search.input_purpose, role=search.input_role,
+            expected_version=confirmed.version,
+            replacement_search_id=executor.replacement_search_id_for_question,
+        )
+
+        typo_reply = await self._rider_message("Tmepe")
+        with self.assertRaisesRegex(InvalidTransition, "rider's reply"):
+            await self.service.provide_detail(
+                self.chat_id, "rider", "pickup", "Phoenix",
+                expected_version=confirmed.version, user_message_id=typo_reply,
+            )
+        self.assertEqual(self.provider.calls, [])
+        executor = ToolExecutor(
+            replace(context, user_message_id=typo_reply), None, AsyncMock(), self.service,
+        )
+        with patch("agent.tool_executor.get_client"):
+            retry = await executor("provide_location_detail", {"role": "pickup", "answer": "Tmepe"})
+        self.assertTrue(retry.awaiting_input)
+        self.assertEqual(retry.result["data"]["needed_detail"], "locality_not_found")
+        await self.service.save_agent_question(
+            self.chat_id, "rider", retry.result["data"]["question"],
+            purpose=retry.input_purpose, role=retry.input_role,
+            expected_version=confirmed.version,
+            replacement_search_id=executor.replacement_search_id_for_question,
+        )
+        city_reply = await self._rider_message("Tempe")
+        tempe = self._city("Tempe")
+        self.provider.cities = [tempe]
+        self.provider.forward = [replace(
+            place("623 W 5th St, Tempe", "Tempe", source="geocoding", result_type="building"),
+            lat=33.43,
+        )]
+        executor = ToolExecutor(
+            replace(context, user_message_id=city_reply), None, AsyncMock(), self.service,
+        )
+        with patch("agent.tool_executor.get_client"):
+            result = await executor("provide_location_detail", {"role": "pickup", "answer": "Tempe"})
+            question = await executor("request_human_input", {
+                "question": "Which option?", "purpose": "candidate_selection", "role": "pickup",
+            })
+        self.assertEqual(self.provider.calls, [
+            ("cities", {"text": "Tmepe"}),
+            ("cities", {"text": "Tempe"}),
+            ("forward", {"text": "623 W 5th St, Tempe", "city_place_id": tempe.place_id}),
+        ])
+        self.assertEqual(result.result["data"]["options"], [
+            {"number": 1, "label": "623 W 5th St, Tempe"},
+        ])
+        row = await self._row()
+        self.assertEqual((row.version, row.status, row.pickup_lat, row.quote_session_id),
+                         (confirmed.version, "CONFIRMED", 33.45, quote_id))
+        self.assertEqual(executor.ride_turn_context.quote_session_id, quote_id)
+        await self.service.save_agent_question(
+            self.chat_id, "rider", question.result["data"]["question"],
+            purpose=question.input_purpose, role=question.input_role,
+            expected_version=confirmed.version,
+            replacement_search_id=executor.replacement_search_id_for_question,
+        )
+        choice = await self._rider_message("Option 1")
+        await self.service.select_presented_number(
+            self.chat_id, "rider", "pickup", 1,
+            expected_version=confirmed.version, user_message_id=choice,
+        )
+        row = await self._row()
+        self.assertEqual((row.pickup_lat, row.dropoff_lat, row.status),
+                         (33.43, 33.5, "AWAITING_CONFIRMATION"))
+        self.assertIsNone(row.quote_session_id)
+        self.assertIsNone(row.location_replacement_options)
+
+    async def test_ambiguous_replacement_reply_requires_a_fresh_list_after_error(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.45, -112.07,
+            source="manual_pin", expected_version=None,
+        )
+        self.provider.places = [replace(place("Oak Avenue Coffee Shop", "Phoenix"), lat=33.46)]
+        async def present_replacements():
+            result = await self.service.search_point(
+                self.chat_id, "rider", "pickup", "Coffee Shop", kind="shop", preserve_selected=True,
+            )
+            await self.service.save_agent_question(
+                self.chat_id, "rider", "Which replacement?", purpose="candidate_selection",
+                role="pickup", expected_version=pickup.version,
+                replacement_search_id=result.replacement_search_id,
+            )
+
+        await present_replacements()
+        unclear = await self._rider_message("maybe option one")
+        with self.assertRaisesRegex(InvalidTransition, "ask to see the alternatives again"):
+            await self.service.select_presented_number(
+                self.chat_id, "rider", "pickup", 1,
+                expected_version=pickup.version, user_message_id=unclear,
+            )
+        await self._assistant_message("Please ask to see the alternatives again.")
+        await self._rider_message("Show those alternatives again")
+        await present_replacements()
+        choice = await self._rider_message("option one")
+        updated = await self.service.select_presented_number(
+            self.chat_id, "rider", "pickup", 1,
+            expected_version=pickup.version, user_message_id=choice,
+        )
+        self.assertEqual(updated.version, pickup.version + 1)
+
+    async def test_replacement_search_race_and_pin_change_discard_stale_choices(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.45, -112.07,
+            source="manual_pin", expected_version=None,
+        )
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def search(name, kind, **kwargs):
+            if name == "Old Shop":
+                started.set()
+                await release.wait()
+            return [replace(place(name, "Phoenix"), lat=33.46)]
+
+        with patch.object(self.provider, "search_places", side_effect=search):
+            old = asyncio.create_task(self.service.search_point(
+                self.chat_id, "rider", "pickup", "Old Shop", kind="shop", preserve_selected=True,
+            ))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            newer = await self.service.search_point(
+                self.chat_id, "rider", "pickup", "New Shop", kind="shop", preserve_selected=True,
+            )
+            release.set()
+            self.assertTrue((await old).stale)
+        self.assertEqual(newer.version, pickup.version)
+        await self.service.save_agent_question(
+            self.chat_id, "rider", "Choose a replacement", purpose="candidate_selection",
+            role="pickup", expected_version=pickup.version,
+            replacement_search_id=newer.replacement_search_id,
+        )
+        edited = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.5, -112.07,
+            source="manual_pin", expected_version=pickup.version,
+        )
+        self.assertIsNone((await self._row()).location_replacement_options)
+        message = await self._rider_message("Option one")
+        with self.assertRaises(InvalidTransition):
+            await self.service.select_presented_number(
+                self.chat_id, "rider", "pickup", 1,
+                expected_version=edited.version, user_message_id=message,
+            )
+
+    async def test_failed_dropoff_replacement_preserves_selected_points(self):
+        pickup = await self.service.set_pin(
+            self.chat_id, "rider", "pickup", 33.45, -112.07,
+            source="manual_pin", expected_version=None,
+        )
+        dropoff = await self.service.set_pin(
+            self.chat_id, "rider", "dropoff", 33.5, -112.0,
+            source="manual_pin", expected_version=pickup.version,
+        )
+        failed = await self.service.search_point(
+            self.chat_id, "rider", "dropoff", "Coffee Shop", kind="shop", preserve_selected=True,
+        )
+        self.assertEqual(failed.status, "LOOKUP_FAILED")
+        self.assertEqual(failed.version, dropoff.version)
+        self.assertEqual(self.provider.calls[-1][1]["center"], (33.5, -112.0))
+        current = await self._row()
+        self.assertEqual(current.dropoff_lat, 33.5)
+        self.assertEqual(current.dropoff_status, "SELECTED")
+        self.assertIsNone(current.location_replacement_options)
 
     async def test_intervening_assistant_reply_invalidates_numbered_chat_choice(self):
         self.provider.forward = [place(
